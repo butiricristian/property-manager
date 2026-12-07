@@ -69,7 +69,7 @@ export function GenerateInvoiceDialog({
     }
   }, [open]);
 
-  const invoiceBase = parseFloat(booking.gross_amount) || 0;
+  const invoiceBase = booking.gross_amount || 0;
   const taxPercent = sellerVatRegistered ? 19 : 0;
   const taxAmount = invoiceBase * taxPercent / 100;
   const invoiceTotal = invoiceBase + taxAmount;

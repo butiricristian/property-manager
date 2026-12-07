@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -87,7 +88,7 @@ func (s *DashboardService) GetPropertyDashboard(ctx context.Context, propertyID 
 	if err != nil {
 		return nil, err
 	}
-	partnerBase, err := s.applyPercentageExpenses(ctx, pctRows, netIncome, startDate, endDate, baseCurrency, month, &expenses)
+	partnerPayouts, err := s.applyPercentageExpenses(ctx, pctRows, netIncome, startDate, endDate, baseCurrency, month, &expenses)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +113,7 @@ func (s *DashboardService) GetPropertyDashboard(ctx context.Context, propertyID 
 	summary := buildSummary(month, baseCurrency, totalIncome, platformFees, netIncome,
 		bookingsCount, totalNights, startDate, endDate, expenses,
 		analytics.AvgLeadTimeDays, int(analytics.CancelledCount), int(analytics.TotalCount))
-	summary.PartnerPayoutBase = partnerBase
+	summary.PartnerPayouts = partnerPayouts
 	summary.Taxes = taxes
 	summary.TotalTax = totalTax
 	summary.ProfitAfterTax = profit.Sub(totalTax)
@@ -185,7 +186,7 @@ func (s *DashboardService) GetOverallDashboard(ctx context.Context, userID pgtyp
 	if err != nil {
 		return nil, err
 	}
-	partnerBase, err := s.applyPercentageExpenses(ctx, pctRows, netIncome, startDate, endDate, baseCurrency, month, &expenses)
+	partnerPayouts, err := s.applyPercentageExpenses(ctx, pctRows, netIncome, startDate, endDate, baseCurrency, month, &expenses)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +211,7 @@ func (s *DashboardService) GetOverallDashboard(ctx context.Context, userID pgtyp
 	summary := buildSummary(month, baseCurrency, totalIncome, platformFees, netIncome,
 		bookingsCount, totalNights, startDate, endDate, expenses,
 		analytics.AvgLeadTimeDays, int(analytics.CancelledCount), int(analytics.TotalCount))
-	summary.PartnerPayoutBase = partnerBase
+	summary.PartnerPayouts = partnerPayouts
 	summary.Taxes = taxes
 	summary.TotalTax = totalTax
 	summary.ProfitAfterTax = profit.Sub(totalTax)
@@ -388,65 +389,183 @@ func setCategoryDecimal(expenses *models.ExpenseBreakdown, category string, valu
 	}
 }
 
+// partnerPlatforms orders the platforms in the partner payout breakdown.
+var partnerPlatforms = []string{"booking", "airbnb"}
+
 // applyPercentageExpenses charges each percentage expense against the net income
 // it covers: its own property and selected platforms, while it was active. It
-// returns the net income partner payouts are computed on, or all net income when
-// no percentage partner payout applies.
-func (s *DashboardService) applyPercentageExpenses(ctx context.Context, rows []sqlc.Expense, netIncome decimal.Decimal, startDate, endDate pgtype.Date, baseCurrency, month string, expenses *models.ExpenseBreakdown) (decimal.Decimal, error) {
-	expenseIDs := make([]pgtype.UUID, 0, len(rows))
-	partnerExpenseIDs := []pgtype.UUID{}
+// returns the partner payouts split by who each platform pays.
+func (s *DashboardService) applyPercentageExpenses(ctx context.Context, rows []sqlc.Expense, netIncome decimal.Decimal, startDate, endDate pgtype.Date, baseCurrency, month string, expenses *models.ExpenseBreakdown) (models.PartnerPayoutSummary, error) {
+	payouts := models.PartnerPayoutSummary{Platforms: []models.PartnerPayoutPlatform{}}
+	otherIDs := []pgtype.UUID{}
+	partnerIDs := []pgtype.UUID{}
+	partnerExpenses := map[pgtype.UUID]sqlc.Expense{}
 	for _, row := range rows {
-		expenseIDs = append(expenseIDs, row.ID)
 		if row.Category == "partner_payout" {
-			partnerExpenseIDs = append(partnerExpenseIDs, row.ID)
+			partnerIDs = append(partnerIDs, row.ID)
+			partnerExpenses[row.ID] = row
+		} else {
+			otherIDs = append(otherIDs, row.ID)
 		}
 	}
 
+	hundred := decimal.NewFromInt(100)
+
 	netRows, err := s.queries.GetPercentageExpenseNetIncome(ctx, sqlc.GetPercentageExpenseNetIncomeParams{
-		ExpenseIds: expenseIDs,
+		ExpenseIds: otherIDs,
 		StartDate:  startDate,
 		EndDate:    endDate,
 	})
 	if err != nil {
-		return decimal.Zero, err
+		return payouts, err
 	}
 	baseByExpense := map[pgtype.UUID]decimal.Decimal{}
 	for _, row := range netRows {
 		net, err := s.exchangeSvc.Convert(ctx, numericToDecimal(row.NetIncome), row.Currency, baseCurrency, month)
 		if err != nil {
-			return decimal.Zero, err
+			return payouts, err
 		}
 		baseByExpense[row.ExpenseID] = baseByExpense[row.ExpenseID].Add(net)
 	}
-
-	hundred := decimal.NewFromInt(100)
 	for _, row := range rows {
+		if row.Category == "partner_payout" {
+			continue
+		}
 		pct := numericToDecimal(row.Percentage)
 		amount := pct.Div(hundred).Mul(baseByExpense[row.ID]).Round(2)
 		setCategoryDecimal(expenses, row.Category, amount)
 		expenses.Total = expenses.Total.Add(amount)
 	}
 
-	if len(partnerExpenseIDs) == 0 {
-		return netIncome, nil
+	if len(partnerIDs) == 0 {
+		payouts.Base = netIncome
+		return payouts, nil
 	}
-	coveredRows, err := s.queries.GetNetIncomeCoveredByExpenses(ctx, sqlc.GetNetIncomeCoveredByExpensesParams{
-		ExpenseIds: partnerExpenseIDs,
+
+	// Every partner payout sharing one percentage lets the dashboard name it.
+	var commonPct *decimal.Decimal
+	for i, id := range partnerIDs {
+		pct := numericToDecimal(partnerExpenses[id].Percentage)
+		if i == 0 {
+			commonPct = &pct
+		} else if commonPct != nil && !commonPct.Equal(pct) {
+			commonPct = nil
+		}
+	}
+	payouts.Percentage = commonPct
+
+	type platformKey struct {
+		expenseID pgtype.UUID
+		platform  string
+	}
+	type platformIncome struct {
+		net      decimal.Decimal
+		bookings int
+	}
+	incomeRows, err := s.queries.GetPartnerPayoutNetIncomeByPlatform(ctx, sqlc.GetPartnerPayoutNetIncomeByPlatformParams{
+		ExpenseIds: partnerIDs,
 		StartDate:  startDate,
 		EndDate:    endDate,
 	})
 	if err != nil {
-		return decimal.Zero, err
+		return payouts, err
 	}
-	partnerBase := decimal.Zero
+	incomeByKey := map[platformKey]platformIncome{}
+	for _, row := range incomeRows {
+		net, err := s.exchangeSvc.Convert(ctx, numericToDecimal(row.NetIncome), row.Currency, baseCurrency, month)
+		if err != nil {
+			return payouts, err
+		}
+		key := platformKey{row.ExpenseID, row.Platform}
+		income := incomeByKey[key]
+		income.net = income.net.Add(net)
+		income.bookings += int(row.BookingsCount)
+		incomeByKey[key] = income
+	}
+
+	// One row per platform and payee, so a platform paying the user for one
+	// property and the partner for another shows up on both sides.
+	type rowKey struct {
+		platform     string
+		paidDirectly bool
+	}
+	byRow := map[rowKey]*models.PartnerPayoutPlatform{}
+	for _, id := range partnerIDs {
+		expense := partnerExpenses[id]
+		pct := numericToDecimal(expense.Percentage)
+		for _, platform := range partnerPlatforms {
+			income, ok := incomeByKey[platformKey{id, platform}]
+			if !ok {
+				continue
+			}
+			paidDirectly := !slices.Contains(expense.IncomePlatforms, platform)
+			share := partnerShare(income.net, pct, paidDirectly)
+			if paidDirectly {
+				payouts.PaidDirectly = payouts.PaidDirectly.Add(share)
+			} else {
+				payouts.Owed = payouts.Owed.Add(share)
+				setCategoryDecimal(expenses, "partner_payout", share)
+				expenses.Total = expenses.Total.Add(share)
+			}
+			key := rowKey{platform, paidDirectly}
+			if byRow[key] == nil {
+				byRow[key] = &models.PartnerPayoutPlatform{Platform: platform, PaidDirectly: paidDirectly}
+			}
+			byRow[key].BookingsCount += income.bookings
+			byRow[key].Payout = byRow[key].Payout.Add(income.net)
+			byRow[key].PartnerShare = byRow[key].PartnerShare.Add(share)
+		}
+	}
+	// Platforms with no bookings yet still show where they would be paid.
+	for _, id := range partnerIDs {
+		for _, platform := range partnerPlatforms {
+			key := rowKey{platform, !slices.Contains(partnerExpenses[id].IncomePlatforms, platform)}
+			if byRow[key] == nil {
+				byRow[key] = &models.PartnerPayoutPlatform{Platform: platform, PaidDirectly: key.paidDirectly}
+			}
+		}
+	}
+	for _, platform := range partnerPlatforms {
+		for _, paidDirectly := range []bool{false, true} {
+			if row := byRow[rowKey{platform, paidDirectly}]; row != nil {
+				payouts.Platforms = append(payouts.Platforms, *row)
+			}
+		}
+	}
+	payouts.Total = payouts.Owed.Add(payouts.PaidDirectly)
+
+	coveredRows, err := s.queries.GetNetIncomeCoveredByExpenses(ctx, sqlc.GetNetIncomeCoveredByExpensesParams{
+		ExpenseIds: partnerIDs,
+		StartDate:  startDate,
+		EndDate:    endDate,
+	})
+	if err != nil {
+		return payouts, err
+	}
+	payouts.Base = payouts.PaidDirectly
 	for _, row := range coveredRows {
 		net, err := s.exchangeSvc.Convert(ctx, numericToDecimal(row.NetIncome), row.Currency, baseCurrency, month)
 		if err != nil {
-			return decimal.Zero, err
+			return payouts, err
 		}
-		partnerBase = partnerBase.Add(net)
+		payouts.Base = payouts.Base.Add(net)
 	}
-	return partnerBase, nil
+	return payouts, nil
+}
+
+// partnerShare is the partner's cut of a platform's net income at pct percent.
+// When the platform pays the partner directly, net is only the user's share
+// (100 - pct percent of the whole), so the partner's share is scaled from it.
+func partnerShare(net, pct decimal.Decimal, paidDirectly bool) decimal.Decimal {
+	hundred := decimal.NewFromInt(100)
+	if !paidDirectly {
+		return pct.Div(hundred).Mul(net).Round(2)
+	}
+	userPct := hundred.Sub(pct)
+	if !userPct.IsPositive() {
+		return decimal.Zero
+	}
+	return net.Mul(pct).Div(userPct).Round(2)
 }
 
 func numericToFloat(n pgtype.Numeric) float64 {

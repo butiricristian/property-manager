@@ -130,27 +130,53 @@ JOIN bookings b ON b.property_id = e.property_id
 WHERE e.id = ANY(@expense_ids::uuid[])
 GROUP BY e.id, b.currency;
 
--- Net income covered by at least one of the given expenses, so income under two
--- overlapping expenses is only counted once.
+-- Net income per platform under each partner payout expense, across every
+-- platform: those outside its income_platforms pay the partner directly, so the
+-- partner's share there is worked out from the user's own share.
+-- name: GetPartnerPayoutNetIncomeByPlatform :many
+SELECT
+    e.id AS expense_id,
+    b.platform,
+    b.currency,
+    COALESCE(SUM(b.net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COUNT(*)::INT AS bookings_count
+FROM expenses e
+JOIN bookings b ON b.property_id = e.property_id
+    AND b.status != 'cancelled'
+    AND b.check_out >= GREATEST(
+        @start_date::date,
+        CASE WHEN e.recurring THEN e.date ELSE date_trunc('month', e.date)::date END
+    )
+    AND b.check_out < LEAST(
+        @end_date::date,
+        CASE WHEN e.recurring THEN COALESCE(e.end_date + 1, @end_date::date)
+             ELSE (date_trunc('month', e.date) + INTERVAL '1 month')::date END
+    )
+WHERE e.id = ANY(@expense_ids::uuid[])
+GROUP BY e.id, b.platform, b.currency;
+
+-- Net income per platform covered by at least one of the given expenses, so
+-- income under two overlapping expenses is only counted once.
 -- name: GetNetIncomeCoveredByExpenses :many
 SELECT
+    b.platform,
     b.currency,
-    COALESCE(SUM(b.net_amount), 0)::DECIMAL(10,2) AS net_income
+    COALESCE(SUM(b.net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COUNT(*)::INT AS bookings_count
 FROM bookings b
-WHERE EXISTS (
+WHERE b.status != 'cancelled'
+  AND EXISTS (
     SELECT 1 FROM expenses e
     WHERE e.id = ANY(@expense_ids::uuid[])
       AND b.property_id = e.property_id
-        AND b.platform = ANY(e.income_platforms)
-        AND b.status != 'cancelled'
-        AND b.check_out >= GREATEST(
-            @start_date::date,
-            CASE WHEN e.recurring THEN e.date ELSE date_trunc('month', e.date)::date END
-        )
-        AND b.check_out < LEAST(
-            @end_date::date,
-            CASE WHEN e.recurring THEN COALESCE(e.end_date + 1, @end_date::date)
-                 ELSE (date_trunc('month', e.date) + INTERVAL '1 month')::date END
-        )
+      AND b.check_out >= GREATEST(
+          @start_date::date,
+          CASE WHEN e.recurring THEN e.date ELSE date_trunc('month', e.date)::date END
+      )
+      AND b.check_out < LEAST(
+          @end_date::date,
+          CASE WHEN e.recurring THEN COALESCE(e.end_date + 1, @end_date::date)
+               ELSE (date_trunc('month', e.date) + INTERVAL '1 month')::date END
+      )
 )
-GROUP BY b.currency;
+GROUP BY b.platform, b.currency;

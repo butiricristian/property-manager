@@ -89,8 +89,8 @@ export function BookingsPage() {
   const nightsBooked = active.reduce((a, b) => a + b.nights, 0);
   const daysInPeriod = daysInRange(dateRange.startDate, dateRange.endDate);
   const occupancy = daysInPeriod > 0 ? Math.min(nightsBooked / daysInPeriod, 1) * 100 : 0;
-  const netRevenue = active.reduce((a, b) => a + parseFloat(b.net_amount), 0);
-  const grossSum = active.reduce((a, b) => a + parseFloat(b.gross_amount), 0);
+  const netRevenue = active.reduce((a, b) => a + b.net_amount, 0);
+  const grossSum = active.reduce((a, b) => a + b.gross_amount, 0);
   const avgNightlyRate = confirmedCount > 0 ? grossSum / confirmedCount : 0;
   const avgStay = confirmedCount > 0 ? nightsBooked / confirmedCount : 0;
 
@@ -111,14 +111,14 @@ export function BookingsPage() {
       value: `${nightsBooked} / ${daysInPeriod}`,
       note: `${Math.round(occupancy)}% occupancy`,
     },
-    { label: "Net revenue", value: formatAmount(String(netRevenue), currency), note: "after platform fees" },
-    { label: "Avg nightly rate", value: formatAmount(String(avgNightlyRate), currency), note: "per booking, gross" },
+    { label: "Net revenue", value: formatAmount(netRevenue, currency), note: "after platform fees" },
+    { label: "Avg nightly rate", value: formatAmount(avgNightlyRate, currency), note: "per booking, gross" },
     { label: "Avg stay length", value: `${avgStay.toFixed(1)} nts`, note: "nights per booking" },
     ...(inProgressMonth
       ? [
           {
             label: "Est. month revenue",
-            value: estimateReady ? formatAmount(String(estMonthRevenue), currency) : "N/A",
+            value: estimateReady ? formatAmount(estMonthRevenue, currency) : "N/A",
             note: estimateReady
               ? `projected from ${daysInPeriod} of ${daysInMonth} days`
               : "not enough data yet",
@@ -364,10 +364,9 @@ function formatDate(d: string): string {
   return new Date(d).toLocaleDateString("en-GB");
 }
 
-function formatAmount(v: string, currency = "EUR"): string {
-  const n = typeof v === "string" ? parseFloat(v) : v;
+function formatAmount(v: number, currency = "EUR"): string {
   return new Intl.NumberFormat("en-EU", {
     style: "currency",
     currency,
-  }).format(n);
+  }).format(v);
 }

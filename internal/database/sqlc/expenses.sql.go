@@ -350,26 +350,27 @@ func (q *Queries) GetExpensesByCategoryCurrency(ctx context.Context, arg GetExpe
 
 const getNetIncomeCoveredByExpenses = `-- name: GetNetIncomeCoveredByExpenses :many
 SELECT
+    b.platform,
     b.currency,
-    COALESCE(SUM(b.net_amount), 0)::DECIMAL(10,2) AS net_income
+    COALESCE(SUM(b.net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COUNT(*)::INT AS bookings_count
 FROM bookings b
-WHERE EXISTS (
+WHERE b.status != 'cancelled'
+  AND EXISTS (
     SELECT 1 FROM expenses e
     WHERE e.id = ANY($1::uuid[])
       AND b.property_id = e.property_id
-        AND b.platform = ANY(e.income_platforms)
-        AND b.status != 'cancelled'
-        AND b.check_out >= GREATEST(
-            $2::date,
-            CASE WHEN e.recurring THEN e.date ELSE date_trunc('month', e.date)::date END
-        )
-        AND b.check_out < LEAST(
-            $3::date,
-            CASE WHEN e.recurring THEN COALESCE(e.end_date + 1, $3::date)
-                 ELSE (date_trunc('month', e.date) + INTERVAL '1 month')::date END
-        )
+      AND b.check_out >= GREATEST(
+          $2::date,
+          CASE WHEN e.recurring THEN e.date ELSE date_trunc('month', e.date)::date END
+      )
+      AND b.check_out < LEAST(
+          $3::date,
+          CASE WHEN e.recurring THEN COALESCE(e.end_date + 1, $3::date)
+               ELSE (date_trunc('month', e.date) + INTERVAL '1 month')::date END
+      )
 )
-GROUP BY b.currency
+GROUP BY b.platform, b.currency
 `
 
 type GetNetIncomeCoveredByExpensesParams struct {
@@ -379,12 +380,14 @@ type GetNetIncomeCoveredByExpensesParams struct {
 }
 
 type GetNetIncomeCoveredByExpensesRow struct {
-	Currency  string         `json:"currency"`
-	NetIncome pgtype.Numeric `json:"net_income"`
+	Platform      string         `json:"platform"`
+	Currency      string         `json:"currency"`
+	NetIncome     pgtype.Numeric `json:"net_income"`
+	BookingsCount int32          `json:"bookings_count"`
 }
 
-// Net income covered by at least one of the given expenses, so income under two
-// overlapping expenses is only counted once.
+// Net income per platform covered by at least one of the given expenses, so
+// income under two overlapping expenses is only counted once.
 func (q *Queries) GetNetIncomeCoveredByExpenses(ctx context.Context, arg GetNetIncomeCoveredByExpensesParams) ([]GetNetIncomeCoveredByExpensesRow, error) {
 	rows, err := q.db.Query(ctx, getNetIncomeCoveredByExpenses, arg.ExpenseIds, arg.StartDate, arg.EndDate)
 	if err != nil {
@@ -394,7 +397,78 @@ func (q *Queries) GetNetIncomeCoveredByExpenses(ctx context.Context, arg GetNetI
 	items := []GetNetIncomeCoveredByExpensesRow{}
 	for rows.Next() {
 		var i GetNetIncomeCoveredByExpensesRow
-		if err := rows.Scan(&i.Currency, &i.NetIncome); err != nil {
+		if err := rows.Scan(
+			&i.Platform,
+			&i.Currency,
+			&i.NetIncome,
+			&i.BookingsCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getPartnerPayoutNetIncomeByPlatform = `-- name: GetPartnerPayoutNetIncomeByPlatform :many
+SELECT
+    e.id AS expense_id,
+    b.platform,
+    b.currency,
+    COALESCE(SUM(b.net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COUNT(*)::INT AS bookings_count
+FROM expenses e
+JOIN bookings b ON b.property_id = e.property_id
+    AND b.status != 'cancelled'
+    AND b.check_out >= GREATEST(
+        $1::date,
+        CASE WHEN e.recurring THEN e.date ELSE date_trunc('month', e.date)::date END
+    )
+    AND b.check_out < LEAST(
+        $2::date,
+        CASE WHEN e.recurring THEN COALESCE(e.end_date + 1, $2::date)
+             ELSE (date_trunc('month', e.date) + INTERVAL '1 month')::date END
+    )
+WHERE e.id = ANY($3::uuid[])
+GROUP BY e.id, b.platform, b.currency
+`
+
+type GetPartnerPayoutNetIncomeByPlatformParams struct {
+	StartDate  pgtype.Date   `json:"start_date"`
+	EndDate    pgtype.Date   `json:"end_date"`
+	ExpenseIds []pgtype.UUID `json:"expense_ids"`
+}
+
+type GetPartnerPayoutNetIncomeByPlatformRow struct {
+	ExpenseID     pgtype.UUID    `json:"expense_id"`
+	Platform      string         `json:"platform"`
+	Currency      string         `json:"currency"`
+	NetIncome     pgtype.Numeric `json:"net_income"`
+	BookingsCount int32          `json:"bookings_count"`
+}
+
+// Net income per platform under each partner payout expense, across every
+// platform: those outside its income_platforms pay the partner directly, so the
+// partner's share there is worked out from the user's own share.
+func (q *Queries) GetPartnerPayoutNetIncomeByPlatform(ctx context.Context, arg GetPartnerPayoutNetIncomeByPlatformParams) ([]GetPartnerPayoutNetIncomeByPlatformRow, error) {
+	rows, err := q.db.Query(ctx, getPartnerPayoutNetIncomeByPlatform, arg.StartDate, arg.EndDate, arg.ExpenseIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GetPartnerPayoutNetIncomeByPlatformRow{}
+	for rows.Next() {
+		var i GetPartnerPayoutNetIncomeByPlatformRow
+		if err := rows.Scan(
+			&i.ExpenseID,
+			&i.Platform,
+			&i.Currency,
+			&i.NetIncome,
+			&i.BookingsCount,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

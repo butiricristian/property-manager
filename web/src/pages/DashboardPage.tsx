@@ -17,7 +17,12 @@ import { useAuth } from "@/context/AuthContext";
 import { DateRangeSelector } from "@/components/DateRangeSelector";
 import { ImportBookingsDialog } from "@/components/ImportBookingsDialog";
 import { Button } from "@/components/ui/button";
-import type { DashboardSummary, Property } from "@/types";
+import type {
+  DashboardSummary,
+  PartnerPayoutPlatform,
+  PartnerPayoutSummary,
+  Property,
+} from "@/types";
 import { AlertTriangle, Lock, Upload, X } from "lucide-react";
 import {
   money,
@@ -334,12 +339,12 @@ function DashboardContent({
   const takehome = summary.profit_after_tax;
   const profit = summary.profit;
   const fees = summary.platform_fees;
-  const partnerPayout = summary.expenses.partner_payout;
-  const hasPartner = partnerPayout > 0;
-  // The payout is a % of net income and already sits inside expenses.total,
-  // so `profit` is what's left for you after it — don't subtract it again.
-  const partnerBase = summary.partner_payout_base;
-  const partnerBaseIsPartial = partnerBase !== summary.net_income;
+  // The partner's share of payouts made to you already sits inside
+  // expenses.total, and platforms that pay the partner directly never paid you
+  // their share, so `profit` is what's left for you — don't subtract it again.
+  const partnerPayouts = summary.partner_payouts;
+  const partnerTotal = partnerPayouts.total;
+  const hasPartner = partnerTotal > 0;
 
   const occ = summary.occupancy_rate; // 0..1
   const bookedNights = Math.round(occ * days);
@@ -516,21 +521,27 @@ function DashboardContent({
           {hasPartner && (
             <div className="flex items-center justify-between border-t border-dashed border-[#EAE2D6] pt-[13px] text-[12.5px] text-muted-foreground">
               <span>
-                Partner split on {partnerBaseIsPartial ? "selected" : "net"} income (
-                {money(partnerBase, cur)})
+                Partner split on net income ({money(partnerPayouts.base, cur)})
               </span>
               <span className={blur}>
                 Your share after expenses{" "}
                 <b className="font-bold text-foreground">{money(profit, cur)}</b>{" "}
                 · Partner{" "}
-                <b className="font-bold text-foreground">
-                  {money(partnerPayout, cur)}
-                </b>
+                <b className="font-bold text-foreground">{money(partnerTotal, cur)}</b>
               </span>
             </div>
           )}
         </div>
       </div>
+
+      {hasPartner && (
+        <PartnerPayoutSection
+          payouts={partnerPayouts}
+          monthName={monthName}
+          cur={cur}
+          blur={blur}
+        />
+      )}
 
       {/* Insights */}
       <SectionHeader>What to look at</SectionHeader>
@@ -757,6 +768,190 @@ function DashboardContent({
       </div>
     </>
   );
+}
+
+const PLATFORMS: Record<PartnerPayoutPlatform["platform"], { name: string; dot: string }> = {
+  booking: { name: "Booking.com", dot: "#2C5FA8" },
+  airbnb: { name: "Airbnb", dot: "#C0603A" },
+};
+
+/** Partner payout split by who each platform pays, and what's left to settle. */
+function PartnerPayoutSection({
+  payouts,
+  monthName,
+  cur,
+  blur,
+}: {
+  payouts: PartnerPayoutSummary;
+  monthName: string;
+  cur: string;
+  blur: string;
+}) {
+  const toYou = payouts.platforms.filter((p) => !p.paid_directly);
+  const toPartner = payouts.platforms.filter((p) => p.paid_directly);
+  const { owed, paid_directly: paidDirectly, total } = payouts;
+  const pct = payouts.percentage ?? null;
+  const directNames = toPartner.map((p) => PLATFORMS[p.platform].name).join(" and ");
+
+  const columns = [toYou.length > 0, toPartner.length > 0].filter(Boolean).length;
+  const gridCols =
+    columns === 2 ? "lg:grid-cols-[1fr_1fr_0.9fr]" : "lg:grid-cols-[1.6fr_1fr]";
+
+  return (
+    <div className="flex flex-col gap-[18px] rounded-[20px] border bg-card p-[24px_26px]">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="font-heading text-[17px] font-semibold">
+          Partner payout · {monthName}
+        </h2>
+        <div className="text-[12.5px] text-[#6E6459]">
+          {pct !== null && (
+            <>
+              Partner gets <b className="text-foreground">{formatPct(pct)}</b> of net
+              income ·{" "}
+            </>
+          )}
+          split by who each platform pays
+        </div>
+      </div>
+      <div className={`grid gap-4 ${gridCols}`}>
+        {toYou.length > 0 && (
+          <PayoutCard
+            title="Paid to you"
+            tag="YOU SEND THEIR SHARE"
+            tagBg="#F5EAD6"
+            tagColor="#7A5A18"
+            payoutLabel="Payout"
+            rows={toYou}
+            footerLabel="You owe your partner"
+            footerAmount={owed}
+            cur={cur}
+            blur={blur}
+          />
+        )}
+        {toPartner.length > 0 && (
+          <PayoutCard
+            title="Paid to your partner directly"
+            tag="THEIR SHARE COVERED"
+            tagBg="#E4F0E6"
+            tagColor="#2C7A4C"
+            payoutLabel="Your share"
+            rows={toPartner}
+            footerLabel={`Already paid by ${directNames}`}
+            footerAmount={paidDirectly}
+            cur={cur}
+            blur={blur}
+          />
+        )}
+
+        {/* Settlement */}
+        <div className="flex flex-col gap-2.5 rounded-[14px] bg-primary p-[18px_20px] text-primary-foreground">
+          <div className="text-[13px] font-semibold text-[#C9BEAF]">Net to settle</div>
+          <div
+            className={`font-heading text-[34px] font-bold leading-none tracking-[-0.02em] ${blur}`}
+          >
+            {money(owed, cur)}
+          </div>
+          <div className="text-[14px] font-bold text-[#8FE0AB]">
+            {owed > 0.005 ? "You send your partner" : "Nothing to send"}
+          </div>
+          <div
+            className={`mt-auto flex flex-col gap-1.5 border-t border-[rgba(243,239,232,0.14)] pt-2.5 text-[12.5px] text-[#C9BEAF] ${blur}`}
+          >
+            <div className="flex justify-between gap-2">
+              <span>Total partner payout</span>
+              <b className="text-primary-foreground">{money(total, cur)}</b>
+            </div>
+            {paidDirectly > 0 && (
+              <div className="flex justify-between gap-2">
+                <span>Already paid by {directNames}</span>
+                <b className="text-primary-foreground">−{money(paidDirectly, cur)}</b>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PayoutCard({
+  title,
+  tag,
+  tagBg,
+  tagColor,
+  payoutLabel,
+  rows,
+  footerLabel,
+  footerAmount,
+  cur,
+  blur,
+}: {
+  title: string;
+  tag: string;
+  tagBg: string;
+  tagColor: string;
+  payoutLabel: string;
+  rows: PartnerPayoutPlatform[];
+  footerLabel: string;
+  footerAmount: number;
+  cur: string;
+  blur: string;
+}) {
+  return (
+    <div className="flex flex-col gap-3 rounded-[14px] border p-[16px_18px]">
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-[13.5px] font-bold">{title}</div>
+        <span
+          className="rounded-md px-2 py-1 text-[10.5px] font-bold tracking-[0.06em]"
+          style={{ background: tagBg, color: tagColor }}
+        >
+          {tag}
+        </span>
+      </div>
+      <div className="grid grid-cols-[1.4fr_1fr_1fr] gap-2 text-[11px] font-bold uppercase tracking-[0.04em] text-[#6E6459]">
+        <span>Platform</span>
+        <span className="text-right">{payoutLabel}</span>
+        <span className="text-right">Partner share</span>
+      </div>
+      {rows.map((r) => {
+        const platform = PLATFORMS[r.platform];
+        return (
+          <div
+            key={r.platform}
+            className="grid grid-cols-[1.4fr_1fr_1fr] items-center gap-2 text-[13.5px]"
+          >
+            <span className="flex flex-col gap-0.5">
+              <span className="inline-flex items-center gap-[7px] font-semibold">
+                <span
+                  aria-hidden="true"
+                  className="h-2 w-2 flex-none rounded-full"
+                  style={{ background: platform.dot }}
+                />
+                {platform.name}
+              </span>
+              <span className="text-[11.5px] text-[#6E6459]">
+                {r.bookings_count} booking{r.bookings_count === 1 ? "" : "s"}
+              </span>
+            </span>
+            <span className={`text-right text-[#6E6459] ${blur}`}>
+              {money(r.payout, cur)}
+            </span>
+            <span className={`text-right font-bold ${blur}`}>
+              {money(r.partner_share, cur)}
+            </span>
+          </div>
+        );
+      })}
+      <div className="mt-auto flex justify-between border-t border-dashed border-[#EAE2D6] pt-2.5 text-[13px]">
+        <span className="text-[#6E6459]">{footerLabel}</span>
+        <b className={blur}>{money(footerAmount, cur)}</b>
+      </div>
+    </div>
+  );
+}
+
+function formatPct(pct: number): string {
+  return `${Number.isInteger(pct) ? pct : pct.toFixed(1)}%`;
 }
 
 function SectionHeader({ children }: { children: React.ReactNode }) {

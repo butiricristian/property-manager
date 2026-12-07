@@ -37,10 +37,10 @@ export interface Booking {
   check_in: string;
   check_out: string;
   nights: number;
-  gross_amount: string;
-  price: string;
-  platform_fee: string;
-  net_amount: string;
+  gross_amount: number;
+  price: number;
+  platform_fee: number;
+  net_amount: number;
   currency: string;
   status: "confirmed" | "cancelled" | "completed";
   created_at: string;
@@ -51,13 +51,13 @@ export interface Expense {
   property_id: string;
   category: ExpenseCategory;
   description: string;
-  amount: string;
+  amount: number;
   currency: string;
   date: string;
   end_date: string | null;
   recurring: boolean;
   is_percentage: boolean;
-  percentage: string;
+  percentage: number;
   income_platforms: IncomePlatform[];
   created_at: string;
 }
@@ -102,13 +102,36 @@ export interface TaxEstimate {
   amount: number;
 }
 
+export interface PartnerPayoutPlatform {
+  platform: "booking" | "airbnb";
+  /** The platform pays the partner their share; only the user's share is imported. */
+  paid_directly: boolean;
+  bookings_count: number;
+  /** Net income the platform paid the user. */
+  payout: number;
+  partner_share: number;
+}
+
+export interface PartnerPayoutSummary {
+  /** Set when every partner payout in range uses the same percentage. */
+  percentage?: number;
+  /** Net income the partner payouts split, the partner's directly paid share included. */
+  base: number;
+  /** Partner's share of payouts made to the user (counted in expenses). */
+  owed: number;
+  /** Partner's share the platforms paid them directly. */
+  paid_directly: number;
+  total: number;
+  platforms: PartnerPayoutPlatform[];
+}
+
 export interface DashboardSummary {
   month: string;
   currency: string;
   total_income: number;
   platform_fees: number;
   net_income: number;
-  partner_payout_base: number;
+  partner_payouts: PartnerPayoutSummary;
   expenses: ExpenseBreakdown;
   profit: number;
   taxes: TaxEstimate[];

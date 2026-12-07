@@ -162,7 +162,7 @@ export function ExpensesPage() {
         const d = String(e.date).slice(0, 10);
         const cur = next[e.category];
         if (!cur || d > cur.date) {
-          next[e.category] = { amount: parseFloat(e.amount), date: d };
+          next[e.category] = { amount: e.amount, date: d };
         }
       }
       persistLastAmounts(propertyId, next);
@@ -270,13 +270,13 @@ export function ExpensesPage() {
     setForm({
       category: expense.category,
       description: expense.description,
-      amount: expense.is_percentage ? "" : expense.amount,
+      amount: expense.is_percentage ? "" : String(expense.amount),
       currency: expense.currency,
       date: dateOnly(expense.date),
       endDate: expense.end_date ? dateOnly(expense.end_date) : "",
       recurring: expense.recurring,
       isPercentage: expense.is_percentage,
-      percentage: expense.is_percentage ? expense.percentage : "",
+      percentage: expense.is_percentage ? String(expense.percentage) : "",
       incomePlatforms: expense.income_platforms,
     });
     setFormOpen(true);
@@ -290,14 +290,14 @@ export function ExpensesPage() {
     setForm({
       category: expense.category,
       description: expense.description,
-      amount: expense.is_percentage ? "" : expense.amount,
+      amount: expense.is_percentage ? "" : String(expense.amount),
       currency: expense.currency,
       date: nextMonthDate(dateOnly(expense.date)),
       // The copy starts next month, so an inherited end date would already be past.
       endDate: "",
       recurring: expense.recurring,
       isPercentage: expense.is_percentage,
-      percentage: expense.is_percentage ? expense.percentage : "",
+      percentage: expense.is_percentage ? String(expense.percentage) : "",
       incomePlatforms: expense.income_platforms,
     });
     setFormOpen(true);
@@ -677,7 +677,7 @@ export function ExpensesPage() {
                 <TableCell>{e.description}</TableCell>
                 <TableCell className="font-medium">
                   {e.is_percentage
-                    ? `${parseFloat(e.percentage)}%${formatIncomeScope(e)}`
+                    ? `${e.percentage}%${formatIncomeScope(e)}`
                     : formatAmount(e.amount, e.currency)}
                 </TableCell>
                 <TableCell>
@@ -751,10 +751,9 @@ function formatCategory(c: string): string {
     .join(" ");
 }
 
-function formatAmount(v: string, currency = "EUR"): string {
-  const n = typeof v === "string" ? parseFloat(v) : v;
+function formatAmount(v: number, currency = "EUR"): string {
   return new Intl.NumberFormat("en-EU", {
     style: "currency",
     currency,
-  }).format(n);
+  }).format(v);
 }
