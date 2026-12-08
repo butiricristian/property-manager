@@ -12,13 +12,13 @@ ORDER BY date DESC;
 SELECT * FROM expenses WHERE id = $1;
 
 -- name: CreateExpense :one
-INSERT INTO expenses (property_id, category, description, amount, currency, date, recurring, is_percentage, percentage, end_date, income_platforms)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+INSERT INTO expenses (property_id, category, description, amount, currency, date, recurring, is_percentage, percentage, end_date, income_platforms, vat_percentage, fixed_basis)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 RETURNING *;
 
 -- name: UpdateExpense :one
 UPDATE expenses
-SET category = $2, description = $3, amount = $4, currency = $5, date = $6, recurring = $7, is_percentage = $8, percentage = $9, end_date = $10, income_platforms = $11
+SET category = $2, description = $3, amount = $4, currency = $5, date = $6, recurring = $7, is_percentage = $8, percentage = $9, end_date = $10, income_platforms = $11, vat_percentage = $12, fixed_basis = $13
 WHERE id = $1
 RETURNING *;
 
@@ -38,6 +38,7 @@ WHERE property_id = $1
   )
   AND (expenses.end_date IS NULL OR expenses.end_date >= @start_date::date)
   AND is_percentage = false
+  AND category != 'city_tax'
 GROUP BY category, currency;
 
 -- name: GetAllExpensesByCategoryCurrency :many
@@ -52,6 +53,7 @@ WHERE (
   )
   AND (expenses.end_date IS NULL OR expenses.end_date >= @start_date::date)
   AND is_percentage = false
+  AND category != 'city_tax'
 GROUP BY category, currency;
 
 -- name: GetAllExpensesByCategoryCurrencyForUser :many
@@ -71,6 +73,7 @@ WHERE e.property_id IN (
   )
   AND (e.end_date IS NULL OR e.end_date >= @start_date::date)
   AND e.is_percentage = false
+  AND e.category != 'city_tax'
 GROUP BY e.category, e.currency;
 
 -- name: GetPercentageExpensesByProperty :many
@@ -81,7 +84,8 @@ WHERE property_id = $1
     OR (recurring = true AND date < @end_date::date)
   )
   AND (expenses.end_date IS NULL OR expenses.end_date >= @start_date::date)
-  AND is_percentage = true;
+  AND is_percentage = true
+  AND category != 'city_tax';
 
 -- name: GetAllPercentageExpenses :many
 SELECT * FROM expenses
@@ -90,7 +94,8 @@ WHERE (
     OR (recurring = true AND date < @end_date::date)
   )
   AND (expenses.end_date IS NULL OR expenses.end_date >= @start_date::date)
-  AND is_percentage = true;
+  AND is_percentage = true
+  AND category != 'city_tax';
 
 -- name: GetAllPercentageExpensesForUser :many
 SELECT e.* FROM expenses e
@@ -104,7 +109,8 @@ WHERE e.property_id IN (
     OR (e.recurring = true AND e.date < @end_date::date)
   )
   AND (e.end_date IS NULL OR e.end_date >= @start_date::date)
-  AND e.is_percentage = true;
+  AND e.is_percentage = true
+  AND e.category != 'city_tax';
 
 -- A percentage expense only counts bookings checking out while it was active: a
 -- recurring one from its start date through its end date, a one-off one during
@@ -180,3 +186,8 @@ WHERE b.status != 'cancelled'
       )
 )
 GROUP BY b.platform, b.currency;
+
+-- name: ListCityTaxExpensesByProperty :many
+SELECT * FROM expenses
+WHERE property_id = $1 AND category = 'city_tax'
+ORDER BY date;

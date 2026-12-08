@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"slices"
 	"time"
@@ -9,14 +10,16 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/cristianbutiri/property-manager-v2/internal/database/sqlc"
+	"github.com/cristianbutiri/property-manager-v2/internal/services"
 )
 
 type ExpenseHandler struct {
 	queries *sqlc.Queries
+	cityTax *services.CityTaxService
 }
 
-func NewExpenseHandler(q *sqlc.Queries) *ExpenseHandler {
-	return &ExpenseHandler{queries: q}
+func NewExpenseHandler(q *sqlc.Queries, cityTax *services.CityTaxService) *ExpenseHandler {
+	return &ExpenseHandler{queries: q, cityTax: cityTax}
 }
 
 func (h *ExpenseHandler) verifyPropertyRead(w http.ResponseWriter, r *http.Request, propertyID pgtype.UUID) bool {
@@ -85,6 +88,8 @@ type createExpenseRequest struct {
 	IsPercentage    bool     `json:"is_percentage"`
 	Percentage      float64  `json:"percentage"`
 	IncomePlatforms []string `json:"income_platforms"`
+	VatPercentage   float64  `json:"vat_percentage"`
+	FixedBasis      string   `json:"fixed_basis"`
 }
 
 // allIncomePlatforms is the default income base of a percentage expense.
@@ -109,6 +114,42 @@ func parseIncomePlatforms(selected []string, category string, isPercentage bool)
 		return nil, fmt.Errorf("select at least one income platform")
 	}
 	return platforms, nil
+}
+
+var cityTaxFixedBases = []string{"guest_night", "night", "booking"}
+
+// parseCityTax reads how a city tax is charged: the VAT a percentage tax leaves
+// out of the room price, or what a fixed amount is charged per. Other expenses
+// have neither.
+func parseCityTax(category string, isPercentage bool, amount, percentage, vatPercentage float64, fixedBasis string) (pgtype.Numeric, pgtype.Text, error) {
+	if category != "city_tax" {
+		return decimalFromFloat(0), pgtype.Text{}, nil
+	}
+	if isPercentage {
+		if percentage <= 0 || percentage >= 100 {
+			return pgtype.Numeric{}, pgtype.Text{}, fmt.Errorf("city tax percentage must be between 0 and 100")
+		}
+		if vatPercentage < 0 || vatPercentage >= 100 {
+			return pgtype.Numeric{}, pgtype.Text{}, fmt.Errorf("VAT percentage must be between 0 and 100")
+		}
+		return decimalFromFloat(vatPercentage), pgtype.Text{}, nil
+	}
+	if amount <= 0 {
+		return pgtype.Numeric{}, pgtype.Text{}, fmt.Errorf("city tax amount must be positive")
+	}
+	if !slices.Contains(cityTaxFixedBases, fixedBasis) {
+		return pgtype.Numeric{}, pgtype.Text{}, fmt.Errorf("choose what the city tax is charged per")
+	}
+	return decimalFromFloat(0), pgtype.Text{String: fixedBasis, Valid: true}, nil
+}
+
+// recalculateCityTax re-applies a property's city tax to its bookings after a
+// city tax expense changed. The expense is saved either way, so a failure is
+// only logged.
+func (h *ExpenseHandler) recalculateCityTax(r *http.Request, propertyID pgtype.UUID) {
+	if err := h.cityTax.Recalculate(r.Context(), propertyID); err != nil {
+		log.Printf("ERROR: failed to recalculate city tax: %v", err)
+	}
 }
 
 // parseEndDate reads the optional last-active day of a recurring expense. An
@@ -166,6 +207,12 @@ func (h *ExpenseHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	vatPercentage, fixedBasis, err := parseCityTax(req.Category, req.IsPercentage, req.Amount, req.Percentage, req.VatPercentage, req.FixedBasis)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	expense, err := h.queries.CreateExpense(r.Context(), sqlc.CreateExpenseParams{
 		PropertyID:      propertyID,
 		Category:        req.Category,
@@ -178,10 +225,15 @@ func (h *ExpenseHandler) Create(w http.ResponseWriter, r *http.Request) {
 		IsPercentage:    req.IsPercentage,
 		Percentage:      decimalFromFloat(req.Percentage),
 		IncomePlatforms: incomePlatforms,
+		VatPercentage:   vatPercentage,
+		FixedBasis:      fixedBasis,
 	})
 	if err != nil {
 		respondInternalError(w, "failed to create expense", err)
 		return
+	}
+	if expense.Category == "city_tax" {
+		h.recalculateCityTax(r, propertyID)
 	}
 	respondJSON(w, http.StatusCreated, expense)
 }
@@ -197,6 +249,8 @@ type updateExpenseRequest struct {
 	IsPercentage    bool     `json:"is_percentage"`
 	Percentage      float64  `json:"percentage"`
 	IncomePlatforms []string `json:"income_platforms"`
+	VatPercentage   float64  `json:"vat_percentage"`
+	FixedBasis      string   `json:"fixed_basis"`
 }
 
 func (h *ExpenseHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +305,12 @@ func (h *ExpenseHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	vatPercentage, fixedBasis, err := parseCityTax(req.Category, req.IsPercentage, req.Amount, req.Percentage, req.VatPercentage, req.FixedBasis)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	updated, err := h.queries.UpdateExpense(r.Context(), sqlc.UpdateExpenseParams{
 		ID:              id,
 		Category:        req.Category,
@@ -263,10 +323,15 @@ func (h *ExpenseHandler) Update(w http.ResponseWriter, r *http.Request) {
 		IsPercentage:    req.IsPercentage,
 		Percentage:      decimalFromFloat(req.Percentage),
 		IncomePlatforms: incomePlatforms,
+		VatPercentage:   vatPercentage,
+		FixedBasis:      fixedBasis,
 	})
 	if err != nil {
 		respondError(w, http.StatusNotFound, "expense not found")
 		return
+	}
+	if expense.Category == "city_tax" || updated.Category == "city_tax" {
+		h.recalculateCityTax(r, expense.PropertyID)
 	}
 	respondJSON(w, http.StatusOK, updated)
 }
@@ -298,6 +363,9 @@ func (h *ExpenseHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	if err := h.queries.DeleteExpense(r.Context(), id); err != nil {
 		respondInternalError(w, "failed to delete expense", err)
 		return
+	}
+	if expense.Category == "city_tax" {
+		h.recalculateCityTax(r, expense.PropertyID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

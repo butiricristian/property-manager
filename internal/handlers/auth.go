@@ -482,6 +482,7 @@ func (h *AuthHandler) seedGuestData(ctx context.Context, propertyID pgtype.UUID)
 		Description:     "Monthly electricity bill",
 		Amount:          demoNumeric(87.50),
 		Percentage:      demoNumeric(0),
+		VatPercentage:   demoNumeric(0),
 		Currency:        "EUR",
 		Date:            demoDate(monthStart.AddDate(0, 0, 14)),
 		Recurring:       true,

@@ -134,5 +134,8 @@ type ExpenseBreakdown struct {
 	Cleaning      decimal.Decimal `json:"cleaning"`
 	Other         decimal.Decimal `json:"other"`
 	PartnerPayout decimal.Decimal `json:"partner_payout"`
-	Total         decimal.Decimal `json:"total"`
+	// City tax on the period's Booking.com bookings, worked out from the
+	// property's city tax expense.
+	CityTax decimal.Decimal `json:"city_tax"`
+	Total   decimal.Decimal `json:"total"`
 }

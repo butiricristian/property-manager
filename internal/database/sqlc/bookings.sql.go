@@ -17,7 +17,7 @@ INSERT INTO bookings (
     check_in, check_out, nights, gross_amount, platform_fee,
     net_amount, currency, status, price, estimated_gross_amount
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-RETURNING id, property_id, platform, platform_reference, guest_name, check_in, check_out, nights, gross_amount, platform_fee, net_amount, currency, status, created_at, price, estimated_gross_amount
+RETURNING id, property_id, platform, platform_reference, guest_name, check_in, check_out, nights, gross_amount, platform_fee, net_amount, currency, status, created_at, price, estimated_gross_amount, city_tax, guests, price_includes_city_tax
 `
 
 type CreateBookingParams struct {
@@ -72,6 +72,9 @@ func (q *Queries) CreateBooking(ctx context.Context, arg CreateBookingParams) (B
 		&i.CreatedAt,
 		&i.Price,
 		&i.EstimatedGrossAmount,
+		&i.CityTax,
+		&i.Guests,
+		&i.PriceIncludesCityTax,
 	)
 	return i, err
 }
@@ -92,6 +95,7 @@ SELECT
     COALESCE(SUM(price), 0)::DECIMAL(10,2) AS total_price,
     COALESCE(SUM(platform_fee), 0)::DECIMAL(10,2) AS platform_fees,
     COALESCE(SUM(net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COALESCE(SUM(city_tax), 0)::DECIMAL(10,2) AS city_tax,
     COUNT(*)::INT AS bookings_count,
     COALESCE(SUM(nights), 0)::INT AS total_nights
 FROM bookings
@@ -112,6 +116,7 @@ type GetAllBookingsSummaryByCurrencyRow struct {
 	TotalPrice    pgtype.Numeric `json:"total_price"`
 	PlatformFees  pgtype.Numeric `json:"platform_fees"`
 	NetIncome     pgtype.Numeric `json:"net_income"`
+	CityTax       pgtype.Numeric `json:"city_tax"`
 	BookingsCount int32          `json:"bookings_count"`
 	TotalNights   int32          `json:"total_nights"`
 }
@@ -131,6 +136,7 @@ func (q *Queries) GetAllBookingsSummaryByCurrency(ctx context.Context, arg GetAl
 			&i.TotalPrice,
 			&i.PlatformFees,
 			&i.NetIncome,
+			&i.CityTax,
 			&i.BookingsCount,
 			&i.TotalNights,
 		); err != nil {
@@ -152,6 +158,7 @@ SELECT
     COALESCE(SUM(b.price), 0)::DECIMAL(10,2) AS total_price,
     COALESCE(SUM(b.platform_fee), 0)::DECIMAL(10,2) AS platform_fees,
     COALESCE(SUM(b.net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COALESCE(SUM(b.city_tax), 0)::DECIMAL(10,2) AS city_tax,
     COUNT(*)::INT AS bookings_count,
     COALESCE(SUM(b.nights), 0)::INT AS total_nights
 FROM bookings b
@@ -179,6 +186,7 @@ type GetAllBookingsSummaryByCurrencyForUserRow struct {
 	TotalPrice    pgtype.Numeric `json:"total_price"`
 	PlatformFees  pgtype.Numeric `json:"platform_fees"`
 	NetIncome     pgtype.Numeric `json:"net_income"`
+	CityTax       pgtype.Numeric `json:"city_tax"`
 	BookingsCount int32          `json:"bookings_count"`
 	TotalNights   int32          `json:"total_nights"`
 }
@@ -199,6 +207,7 @@ func (q *Queries) GetAllBookingsSummaryByCurrencyForUser(ctx context.Context, ar
 			&i.TotalPrice,
 			&i.PlatformFees,
 			&i.NetIncome,
+			&i.CityTax,
 			&i.BookingsCount,
 			&i.TotalNights,
 		); err != nil {
@@ -213,7 +222,7 @@ func (q *Queries) GetAllBookingsSummaryByCurrencyForUser(ctx context.Context, ar
 }
 
 const getBooking = `-- name: GetBooking :one
-SELECT id, property_id, platform, platform_reference, guest_name, check_in, check_out, nights, gross_amount, platform_fee, net_amount, currency, status, created_at, price, estimated_gross_amount FROM bookings WHERE id = $1
+SELECT id, property_id, platform, platform_reference, guest_name, check_in, check_out, nights, gross_amount, platform_fee, net_amount, currency, status, created_at, price, estimated_gross_amount, city_tax, guests, price_includes_city_tax FROM bookings WHERE id = $1
 `
 
 func (q *Queries) GetBooking(ctx context.Context, id pgtype.UUID) (Booking, error) {
@@ -236,6 +245,9 @@ func (q *Queries) GetBooking(ctx context.Context, id pgtype.UUID) (Booking, erro
 		&i.CreatedAt,
 		&i.Price,
 		&i.EstimatedGrossAmount,
+		&i.CityTax,
+		&i.Guests,
+		&i.PriceIncludesCityTax,
 	)
 	return i, err
 }
@@ -304,6 +316,23 @@ func (q *Queries) GetBookingAnalyticsForUser(ctx context.Context, arg GetBooking
 	return i, err
 }
 
+const getBookingGuests = `-- name: GetBookingGuests :one
+SELECT guests FROM bookings
+WHERE platform = $1 AND platform_reference = $2
+`
+
+type GetBookingGuestsParams struct {
+	Platform          string `json:"platform"`
+	PlatformReference string `json:"platform_reference"`
+}
+
+func (q *Queries) GetBookingGuests(ctx context.Context, arg GetBookingGuestsParams) (pgtype.Int4, error) {
+	row := q.db.QueryRow(ctx, getBookingGuests, arg.Platform, arg.PlatformReference)
+	var guests pgtype.Int4
+	err := row.Scan(&guests)
+	return guests, err
+}
+
 const getBookingsSummaryByCurrency = `-- name: GetBookingsSummaryByCurrency :many
 SELECT
     currency,
@@ -311,6 +340,7 @@ SELECT
     COALESCE(SUM(price), 0)::DECIMAL(10,2) AS total_price,
     COALESCE(SUM(platform_fee), 0)::DECIMAL(10,2) AS platform_fees,
     COALESCE(SUM(net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COALESCE(SUM(city_tax), 0)::DECIMAL(10,2) AS city_tax,
     COUNT(*)::INT AS bookings_count,
     COALESCE(SUM(nights), 0)::INT AS total_nights
 FROM bookings
@@ -333,6 +363,7 @@ type GetBookingsSummaryByCurrencyRow struct {
 	TotalPrice    pgtype.Numeric `json:"total_price"`
 	PlatformFees  pgtype.Numeric `json:"platform_fees"`
 	NetIncome     pgtype.Numeric `json:"net_income"`
+	CityTax       pgtype.Numeric `json:"city_tax"`
 	BookingsCount int32          `json:"bookings_count"`
 	TotalNights   int32          `json:"total_nights"`
 }
@@ -352,6 +383,7 @@ func (q *Queries) GetBookingsSummaryByCurrency(ctx context.Context, arg GetBooki
 			&i.TotalPrice,
 			&i.PlatformFees,
 			&i.NetIncome,
+			&i.CityTax,
 			&i.BookingsCount,
 			&i.TotalNights,
 		); err != nil {
@@ -366,7 +398,7 @@ func (q *Queries) GetBookingsSummaryByCurrency(ctx context.Context, arg GetBooki
 }
 
 const listBookingsByProperty = `-- name: ListBookingsByProperty :many
-SELECT id, property_id, platform, platform_reference, guest_name, check_in, check_out, nights, gross_amount, platform_fee, net_amount, currency, status, created_at, price, estimated_gross_amount FROM bookings
+SELECT id, property_id, platform, platform_reference, guest_name, check_in, check_out, nights, gross_amount, platform_fee, net_amount, currency, status, created_at, price, estimated_gross_amount, city_tax, guests, price_includes_city_tax FROM bookings
 WHERE property_id = $1
   AND check_out >= $2::date
   AND check_out < $3::date
@@ -405,6 +437,9 @@ func (q *Queries) ListBookingsByProperty(ctx context.Context, arg ListBookingsBy
 			&i.CreatedAt,
 			&i.Price,
 			&i.EstimatedGrossAmount,
+			&i.CityTax,
+			&i.Guests,
+			&i.PriceIncludesCityTax,
 		); err != nil {
 			return nil, err
 		}
@@ -416,12 +451,94 @@ func (q *Queries) ListBookingsByProperty(ctx context.Context, arg ListBookingsBy
 	return items, nil
 }
 
+const listBookingsForCityTax = `-- name: ListBookingsForCityTax :many
+SELECT id, check_out, nights, guests, price, platform_fee, net_amount, gross_amount, city_tax, currency,
+    price_includes_city_tax
+FROM bookings
+WHERE property_id = $1 AND platform = 'booking'
+`
+
+type ListBookingsForCityTaxRow struct {
+	ID                   pgtype.UUID    `json:"id"`
+	CheckOut             pgtype.Date    `json:"check_out"`
+	Nights               int32          `json:"nights"`
+	Guests               pgtype.Int4    `json:"guests"`
+	Price                pgtype.Numeric `json:"price"`
+	PlatformFee          pgtype.Numeric `json:"platform_fee"`
+	NetAmount            pgtype.Numeric `json:"net_amount"`
+	GrossAmount          pgtype.Numeric `json:"gross_amount"`
+	CityTax              pgtype.Numeric `json:"city_tax"`
+	Currency             string         `json:"currency"`
+	PriceIncludesCityTax bool           `json:"price_includes_city_tax"`
+}
+
+// Booking.com bookings carry the city tax in their payout.
+func (q *Queries) ListBookingsForCityTax(ctx context.Context, propertyID pgtype.UUID) ([]ListBookingsForCityTaxRow, error) {
+	rows, err := q.db.Query(ctx, listBookingsForCityTax, propertyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListBookingsForCityTaxRow{}
+	for rows.Next() {
+		var i ListBookingsForCityTaxRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.CheckOut,
+			&i.Nights,
+			&i.Guests,
+			&i.Price,
+			&i.PlatformFee,
+			&i.NetAmount,
+			&i.GrossAmount,
+			&i.CityTax,
+			&i.Currency,
+			&i.PriceIncludesCityTax,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const updateBookingCityTax = `-- name: UpdateBookingCityTax :exec
+UPDATE bookings
+SET city_tax = $2, gross_amount = $3, net_amount = $4, price = $5, price_includes_city_tax = $6
+WHERE id = $1
+`
+
+type UpdateBookingCityTaxParams struct {
+	ID                   pgtype.UUID    `json:"id"`
+	CityTax              pgtype.Numeric `json:"city_tax"`
+	GrossAmount          pgtype.Numeric `json:"gross_amount"`
+	NetAmount            pgtype.Numeric `json:"net_amount"`
+	Price                pgtype.Numeric `json:"price"`
+	PriceIncludesCityTax bool           `json:"price_includes_city_tax"`
+}
+
+func (q *Queries) UpdateBookingCityTax(ctx context.Context, arg UpdateBookingCityTaxParams) error {
+	_, err := q.db.Exec(ctx, updateBookingCityTax,
+		arg.ID,
+		arg.CityTax,
+		arg.GrossAmount,
+		arg.NetAmount,
+		arg.Price,
+		arg.PriceIncludesCityTax,
+	)
+	return err
+}
+
 const upsertBooking = `-- name: UpsertBooking :one
 INSERT INTO bookings (
     property_id, platform, platform_reference, guest_name,
     check_in, check_out, nights, gross_amount, platform_fee,
-    net_amount, currency, status, price, estimated_gross_amount
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+    net_amount, currency, status, price, estimated_gross_amount, city_tax, guests,
+    price_includes_city_tax
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 ON CONFLICT (platform, platform_reference) DO UPDATE SET
     guest_name = EXCLUDED.guest_name,
     check_in = EXCLUDED.check_in,
@@ -433,8 +550,11 @@ ON CONFLICT (platform, platform_reference) DO UPDATE SET
     currency = EXCLUDED.currency,
     status = EXCLUDED.status,
     price = EXCLUDED.price,
-    estimated_gross_amount = COALESCE(EXCLUDED.estimated_gross_amount, bookings.estimated_gross_amount)
-RETURNING id, property_id, platform, platform_reference, guest_name, check_in, check_out, nights, gross_amount, platform_fee, net_amount, currency, status, created_at, price, estimated_gross_amount
+    estimated_gross_amount = COALESCE(EXCLUDED.estimated_gross_amount, bookings.estimated_gross_amount),
+    city_tax = EXCLUDED.city_tax,
+    guests = COALESCE(EXCLUDED.guests, bookings.guests),
+    price_includes_city_tax = EXCLUDED.price_includes_city_tax
+RETURNING id, property_id, platform, platform_reference, guest_name, check_in, check_out, nights, gross_amount, platform_fee, net_amount, currency, status, created_at, price, estimated_gross_amount, city_tax, guests, price_includes_city_tax
 `
 
 type UpsertBookingParams struct {
@@ -452,6 +572,9 @@ type UpsertBookingParams struct {
 	Status               string         `json:"status"`
 	Price                pgtype.Numeric `json:"price"`
 	EstimatedGrossAmount pgtype.Numeric `json:"estimated_gross_amount"`
+	CityTax              pgtype.Numeric `json:"city_tax"`
+	Guests               pgtype.Int4    `json:"guests"`
+	PriceIncludesCityTax bool           `json:"price_includes_city_tax"`
 }
 
 func (q *Queries) UpsertBooking(ctx context.Context, arg UpsertBookingParams) (Booking, error) {
@@ -470,6 +593,9 @@ func (q *Queries) UpsertBooking(ctx context.Context, arg UpsertBookingParams) (B
 		arg.Status,
 		arg.Price,
 		arg.EstimatedGrossAmount,
+		arg.CityTax,
+		arg.Guests,
+		arg.PriceIncludesCityTax,
 	)
 	var i Booking
 	err := row.Scan(
@@ -489,6 +615,9 @@ func (q *Queries) UpsertBooking(ctx context.Context, arg UpsertBookingParams) (B
 		&i.CreatedAt,
 		&i.Price,
 		&i.EstimatedGrossAmount,
+		&i.CityTax,
+		&i.Guests,
+		&i.PriceIncludesCityTax,
 	)
 	return i, err
 }

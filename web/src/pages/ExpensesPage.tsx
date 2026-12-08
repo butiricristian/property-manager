@@ -35,7 +35,7 @@ import {
 import { useProperty } from "@/context/PropertyContext";
 import { useAuth } from "@/context/AuthContext";
 import { DateRangeSelector } from "@/components/DateRangeSelector";
-import type { Expense, ExpenseCategory, IncomePlatform } from "@/types";
+import type { CityTaxBasis, Expense, ExpenseCategory, IncomePlatform } from "@/types";
 import { Plus, Pencil, Copy, Trash2, Upload, Loader2 } from "lucide-react";
 
 const CATEGORIES: ExpenseCategory[] = [
@@ -46,6 +46,7 @@ const CATEGORIES: ExpenseCategory[] = [
   "maintenance",
   "cleaning",
   "partner_payout",
+  "city_tax",
   "other",
 ];
 
@@ -56,6 +57,7 @@ const CATEGORY_COLORS: Record<ExpenseCategory, string> = {
   water: "#2E8B84",
   cleaning: "#5C8A4E",
   partner_payout: "#7B6FB0",
+  city_tax: "#4F6E9A",
   maintenance: "#8A8075",
   other: "#8A8075",
 };
@@ -74,6 +76,12 @@ const INCOME_PLATFORMS: { value: IncomePlatform; label: string }[] = [
   { value: "airbnb", label: "Airbnb" },
 ];
 const ALL_INCOME_PLATFORMS = INCOME_PLATFORMS.map((p) => p.value);
+
+const CITY_TAX_BASES: { value: CityTaxBasis; label: string }[] = [
+  { value: "guest_night", label: "per guest per night" },
+  { value: "night", label: "per night" },
+  { value: "booking", label: "per booking" },
+];
 
 // Most recent non-percentage amount per category (with its date so newer wins).
 type LastAmountMap = Record<string, { amount: number; date: string }>;
@@ -101,6 +109,8 @@ interface ExpenseForm {
   isPercentage: boolean;
   percentage: string;
   incomePlatforms: IncomePlatform[];
+  vatPercentage: string;
+  fixedBasis: CityTaxBasis;
 }
 
 const emptyForm: ExpenseForm = {
@@ -114,6 +124,8 @@ const emptyForm: ExpenseForm = {
   isPercentage: false,
   percentage: "",
   incomePlatforms: ALL_INCOME_PLATFORMS,
+  vatPercentage: "",
+  fixedBasis: "guest_night",
 };
 
 const dateOnly = (d: string) => String(d).slice(0, 10);
@@ -187,6 +199,7 @@ export function ExpensesPage() {
 
   // Only a percentage partner payout is computed on a selection of income.
   const hasIncomeSelection = form.isPercentage && form.category === "partner_payout";
+  const isCityTax = form.category === "city_tax";
 
   const handleSubmit = async () => {
     if (!propertyId) return;
@@ -210,6 +223,9 @@ export function ExpensesPage() {
       is_percentage: form.isPercentage,
       percentage: form.isPercentage ? parseFloat(form.percentage) : 0,
       income_platforms: form.incomePlatforms,
+      vat_percentage:
+        isCityTax && form.isPercentage ? parseFloat(form.vatPercentage) || 0 : 0,
+      fixed_basis: isCityTax && !form.isPercentage ? form.fixedBasis : "",
     };
 
     if (editingId) {
@@ -252,6 +268,8 @@ export function ExpensesPage() {
       isPercentage: false,
       percentage: "",
       incomePlatforms: ALL_INCOME_PLATFORMS,
+      vatPercentage: "",
+      fixedBasis: "guest_night",
     });
     setFocusAmount(true);
     setFormOpen(true);
@@ -278,6 +296,8 @@ export function ExpensesPage() {
       isPercentage: expense.is_percentage,
       percentage: expense.is_percentage ? String(expense.percentage) : "",
       incomePlatforms: expense.income_platforms,
+      vatPercentage: expense.vat_percentage ? String(expense.vat_percentage) : "",
+      fixedBasis: expense.fixed_basis ?? "guest_night",
     });
     setFormOpen(true);
   };
@@ -299,6 +319,8 @@ export function ExpensesPage() {
       isPercentage: expense.is_percentage,
       percentage: expense.is_percentage ? String(expense.percentage) : "",
       incomePlatforms: expense.income_platforms,
+      vatPercentage: expense.vat_percentage ? String(expense.vat_percentage) : "",
+      fixedBasis: expense.fixed_basis ?? "guest_night",
     });
     setFormOpen(true);
   };
@@ -337,6 +359,8 @@ export function ExpensesPage() {
         isPercentage: false,
         percentage: "",
         incomePlatforms: ALL_INCOME_PLATFORMS,
+        vatPercentage: "",
+        fixedBasis: "guest_night",
       });
       setFormOpen(true);
     } catch (err) {
@@ -420,6 +444,8 @@ export function ExpensesPage() {
                         v && setForm((f) => ({
                           ...f,
                           category: v as ExpenseCategory,
+                          // A city tax applies to every booking until it's ended.
+                          recurring: v === "city_tax" ? true : f.recurring,
                         }))
                       }
                     >
@@ -436,6 +462,12 @@ export function ExpensesPage() {
                         ))}
                       </SelectContent>
                     </Select>
+                    {isCityTax && (
+                      <p className="text-xs text-[#9A9086]">
+                        Charged on each Booking.com booking, which passes it on in the
+                        payout. It counts toward partner payouts but not profit.
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-[7px]">
@@ -458,7 +490,7 @@ export function ExpensesPage() {
                         setForm((f) => ({ ...f, isPercentage: e.target.checked }))
                       }
                     />
-                    Percentage of net income
+                    {isCityTax ? "Percentage of room price" : "Percentage of net income"}
                   </label>
 
                   {hasIncomeSelection && (
@@ -551,6 +583,66 @@ export function ExpensesPage() {
                       )}
                     </div>
                   </div>
+
+                  {isCityTax && form.isPercentage && (
+                    <div className="space-y-[7px]">
+                      <Label>VAT included in the room price</Label>
+                      <div className="flex h-11 items-center gap-2 rounded-lg border-[1.5px] border-input bg-card px-3.5 transition-colors focus-within:border-ring">
+                        <input
+                          inputMode="decimal"
+                          value={form.vatPercentage}
+                          placeholder="0"
+                          onChange={(e) => {
+                            const v = e.target.value.replace(/[^\d.]/g, "");
+                            setForm((f) => ({ ...f, vatPercentage: v }));
+                          }}
+                          onKeyDown={submitOnEnter}
+                          className="w-full min-w-0 bg-transparent font-heading text-[17px] font-semibold text-foreground outline-none placeholder:font-normal placeholder:text-placeholder"
+                        />
+                        <span className="text-[15px] font-medium text-muted-foreground">
+                          %
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#9A9086]">
+                        The percentage is charged on the price before this VAT, e.g. 3%
+                        of a price that includes 11% VAT.
+                      </p>
+                    </div>
+                  )}
+
+                  {isCityTax && !form.isPercentage && (
+                    <div className="space-y-[7px]">
+                      <Label>Charged</Label>
+                      <Select
+                        value={form.fixedBasis}
+                        onValueChange={(v) =>
+                          v && setForm((f) => ({ ...f, fixedBasis: v as CityTaxBasis }))
+                        }
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue>
+                            {(value: string | null) =>
+                              CITY_TAX_BASES.find((b) => b.value === value)?.label ??
+                              "Select"
+                            }
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {CITY_TAX_BASES.map((b) => (
+                            <SelectItem key={b.value} value={b.value}>
+                              {b.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      {form.fixedBasis === "guest_night" && (
+                        <p className="text-xs text-[#9A9086]">
+                          Guests come from the reservations statement. Bookings imported
+                          only from payouts count as one guest.
+                        </p>
+                      )}
+                    </div>
+                  )}
 
                   <div className="space-y-[7px]">
                     <Label>{form.recurring ? "Starts" : "Date"}</Label>
@@ -676,9 +768,11 @@ export function ExpensesPage() {
                 </TableCell>
                 <TableCell>{e.description}</TableCell>
                 <TableCell className="font-medium">
-                  {e.is_percentage
-                    ? `${e.percentage}%${formatIncomeScope(e)}`
-                    : formatAmount(e.amount, e.currency)}
+                  {e.category === "city_tax"
+                    ? formatCityTax(e)
+                    : e.is_percentage
+                      ? `${e.percentage}%${formatIncomeScope(e)}`
+                      : formatAmount(e.amount, e.currency)}
                 </TableCell>
                 <TableCell>
                   {e.recurring
@@ -727,6 +821,16 @@ function formatIncomeScope(e: Expense): string {
   if (e.income_platforms.length === INCOME_PLATFORMS.length) return "";
   const names = INCOME_PLATFORMS.filter((p) => e.income_platforms.includes(p.value));
   return ` of ${names.map((p) => p.label).join(", ")}`;
+}
+
+// Spells out how a city tax is charged.
+function formatCityTax(e: Expense): string {
+  if (e.is_percentage) {
+    const vat = e.vat_percentage > 0 ? ` before ${e.vat_percentage}% VAT` : "";
+    return `${e.percentage}% of room price${vat}`;
+  }
+  const basis = CITY_TAX_BASES.find((b) => b.value === e.fixed_basis)?.label ?? "";
+  return `${formatAmount(e.amount, e.currency)} ${basis}`;
 }
 
 function formatDate(d: string): string {

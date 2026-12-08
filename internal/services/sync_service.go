@@ -100,6 +100,7 @@ func (s *SyncService) syncBookingCom(ctx context.Context, integration sqlc.Integ
 				Currency:          res.Currency,
 				Status:            res.Status,
 				Price:             decimalFromFloat(res.TotalAmount),
+				CityTax:           decimalFromFloat(0),
 			})
 			if err != nil {
 				log.Printf("Booking.com upsert error for reservation %s: %v", res.ID, err)

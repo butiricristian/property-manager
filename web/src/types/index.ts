@@ -41,6 +41,9 @@ export interface Booking {
   price: number;
   platform_fee: number;
   net_amount: number;
+  /** City tax passed on in the payout; inside gross and net, owed to the city hall. */
+  city_tax: number;
+  guests: number | null;
   currency: string;
   status: "confirmed" | "cancelled" | "completed";
   created_at: string;
@@ -59,8 +62,14 @@ export interface Expense {
   is_percentage: boolean;
   percentage: number;
   income_platforms: IncomePlatform[];
+  /** City tax only: the VAT a percentage tax leaves out of the room price. */
+  vat_percentage: number;
+  /** City tax only: what a fixed amount is charged per. */
+  fixed_basis: CityTaxBasis | null;
   created_at: string;
 }
+
+export type CityTaxBasis = "guest_night" | "night" | "booking";
 
 export type IncomePlatform = "booking" | "airbnb";
 
@@ -72,7 +81,8 @@ export type ExpenseCategory =
   | "maintenance"
   | "cleaning"
   | "other"
-  | "partner_payout";
+  | "partner_payout"
+  | "city_tax";
 
 export interface ExpenseBreakdown {
   electricity: number;
@@ -83,6 +93,7 @@ export interface ExpenseBreakdown {
   cleaning: number;
   other: number;
   partner_payout: number;
+  city_tax: number;
   total: number;
 }
 

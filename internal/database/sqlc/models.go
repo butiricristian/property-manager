@@ -25,6 +25,9 @@ type Booking struct {
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	Price                pgtype.Numeric     `json:"price"`
 	EstimatedGrossAmount pgtype.Numeric     `json:"estimated_gross_amount"`
+	CityTax              pgtype.Numeric     `json:"city_tax"`
+	Guests               pgtype.Int4        `json:"guests"`
+	PriceIncludesCityTax bool               `json:"price_includes_city_tax"`
 }
 
 type Expense struct {
@@ -41,6 +44,8 @@ type Expense struct {
 	Percentage      pgtype.Numeric     `json:"percentage"`
 	EndDate         pgtype.Date        `json:"end_date"`
 	IncomePlatforms []string           `json:"income_platforms"`
+	VatPercentage   pgtype.Numeric     `json:"vat_percentage"`
+	FixedBasis      pgtype.Text        `json:"fixed_basis"`
 }
 
 type Integration struct {

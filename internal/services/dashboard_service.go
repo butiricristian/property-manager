@@ -42,6 +42,7 @@ func (s *DashboardService) GetPropertyDashboard(ctx context.Context, propertyID 
 	totalIncome := decimal.Zero
 	platformFees := decimal.Zero
 	netIncome := decimal.Zero
+	cityTax := decimal.Zero
 	bookingsCount := 0
 	totalNights := 0
 
@@ -59,9 +60,14 @@ func (s *DashboardService) GetPropertyDashboard(ctx context.Context, propertyID 
 		if err != nil {
 			return nil, err
 		}
+		tax, err := s.exchangeSvc.Convert(ctx, numericToDecimal(row.CityTax), currency, baseCurrency, month)
+		if err != nil {
+			return nil, err
+		}
 		totalIncome = totalIncome.Add(income)
 		platformFees = platformFees.Add(fees)
 		netIncome = netIncome.Add(net)
+		cityTax = cityTax.Add(tax)
 		bookingsCount += int(row.BookingsCount)
 		totalNights += int(row.TotalNights)
 	}
@@ -79,6 +85,7 @@ func (s *DashboardService) GetPropertyDashboard(ctx context.Context, propertyID 
 	if err != nil {
 		return nil, err
 	}
+	chargeCityTax(&expenses, cityTax)
 
 	pctRows, err := s.queries.GetPercentageExpensesByProperty(ctx, sqlc.GetPercentageExpensesByPropertyParams{
 		PropertyID: propertyID,
@@ -110,7 +117,7 @@ func (s *DashboardService) GetPropertyDashboard(ctx context.Context, propertyID 
 	profit := netIncome.Sub(expenses.Total)
 	taxes, totalTax := s.calculateTaxes(ctx, taxRules, profit, baseCurrency, month, startDate, endDate)
 
-	summary := buildSummary(month, baseCurrency, totalIncome, platformFees, netIncome,
+	summary := buildSummary(month, baseCurrency, totalIncome, platformFees, netIncome, cityTax,
 		bookingsCount, totalNights, startDate, endDate, expenses,
 		analytics.AvgLeadTimeDays, int(analytics.CancelledCount), int(analytics.TotalCount))
 	summary.PartnerPayouts = partnerPayouts
@@ -140,6 +147,7 @@ func (s *DashboardService) GetOverallDashboard(ctx context.Context, userID pgtyp
 	totalIncome := decimal.Zero
 	platformFees := decimal.Zero
 	netIncome := decimal.Zero
+	cityTax := decimal.Zero
 	bookingsCount := 0
 	totalNights := 0
 
@@ -157,9 +165,14 @@ func (s *DashboardService) GetOverallDashboard(ctx context.Context, userID pgtyp
 		if err != nil {
 			return nil, err
 		}
+		tax, err := s.exchangeSvc.Convert(ctx, numericToDecimal(row.CityTax), currency, baseCurrency, month)
+		if err != nil {
+			return nil, err
+		}
 		totalIncome = totalIncome.Add(income)
 		platformFees = platformFees.Add(fees)
 		netIncome = netIncome.Add(net)
+		cityTax = cityTax.Add(tax)
 		bookingsCount += int(row.BookingsCount)
 		totalNights += int(row.TotalNights)
 	}
@@ -177,6 +190,7 @@ func (s *DashboardService) GetOverallDashboard(ctx context.Context, userID pgtyp
 	if err != nil {
 		return nil, err
 	}
+	chargeCityTax(&expenses, cityTax)
 
 	pctRows, err := s.queries.GetAllPercentageExpensesForUser(ctx, sqlc.GetAllPercentageExpensesForUserParams{
 		UserID:    userID,
@@ -208,7 +222,7 @@ func (s *DashboardService) GetOverallDashboard(ctx context.Context, userID pgtyp
 	profit := netIncome.Sub(expenses.Total)
 	taxes, totalTax := s.calculateTaxes(ctx, taxRules, profit, baseCurrency, month, startDate, endDate)
 
-	summary := buildSummary(month, baseCurrency, totalIncome, platformFees, netIncome,
+	summary := buildSummary(month, baseCurrency, totalIncome, platformFees, netIncome, cityTax,
 		bookingsCount, totalNights, startDate, endDate, expenses,
 		analytics.AvgLeadTimeDays, int(analytics.CancelledCount), int(analytics.TotalCount))
 	summary.PartnerPayouts = partnerPayouts
@@ -301,11 +315,14 @@ func (s *DashboardService) aggregateUserExpenses(ctx context.Context, rows []sql
 	return expenses, nil
 }
 
-func buildSummary(month, currency string, totalIncome, platformFees, netIncome decimal.Decimal,
+func buildSummary(month, currency string, totalIncome, platformFees, netIncome, cityTax decimal.Decimal,
 	bookingsCount, totalNights int, startDate, endDate pgtype.Date, expenses models.ExpenseBreakdown,
 	avgLeadTimeDays float64, cancelledCount, totalBookingCount int) *models.DashboardSummary {
 
 	profit := netIncome.Sub(expenses.Total)
+
+	// Rate metrics leave out the city tax, which isn't room revenue.
+	roomIncome := totalIncome.Sub(cityTax)
 
 	daysInRange := endDate.Time.Sub(startDate.Time).Hours() / 24
 	occupancyRate := 0.0
@@ -325,16 +342,16 @@ func buildSummary(month, currency string, totalIncome, platformFees, netIncome d
 		}
 	}
 
-	// ADR = gross income / total nights
+	// ADR = room income / total nights
 	adr := decimal.Zero
 	if totalNights > 0 {
-		adr = totalIncome.Div(decimal.NewFromInt(int64(totalNights))).Round(2)
+		adr = roomIncome.Div(decimal.NewFromInt(int64(totalNights))).Round(2)
 	}
 
-	// RevPAR = gross income / days in month
+	// RevPAR = room income / days in month
 	revpar := decimal.Zero
 	if daysInRange > 0 {
-		revpar = totalIncome.Div(decimal.NewFromFloat(daysInRange)).Round(2)
+		revpar = roomIncome.Div(decimal.NewFromFloat(daysInRange)).Round(2)
 	}
 
 	// Avg stay length = total nights / bookings count (non-cancelled)
@@ -366,6 +383,13 @@ func buildSummary(month, currency string, totalIncome, platformFees, netIncome d
 		AvgLeadTimeDays:        math.Round(avgLeadTimeDays*10) / 10,
 		CancellationRate:       cancellationRate,
 	}
+}
+
+// chargeCityTax adds the city tax on the period's bookings to the expenses. The
+// payouts carry it, but it is owed to the city hall.
+func chargeCityTax(expenses *models.ExpenseBreakdown, cityTax decimal.Decimal) {
+	expenses.CityTax = expenses.CityTax.Add(cityTax)
+	expenses.Total = expenses.Total.Add(cityTax)
 }
 
 func setCategoryDecimal(expenses *models.ExpenseBreakdown, category string, value decimal.Decimal) {

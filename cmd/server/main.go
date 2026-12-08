@@ -49,7 +49,8 @@ func main() {
 
 	exchangeSvc := services.NewExchangeService(cfg.BaseCurrency)
 	dashboardSvc := services.NewDashboardService(queries, exchangeSvc)
-	importSvc := services.NewImportService(queries)
+	cityTaxSvc := services.NewCityTaxService(queries, exchangeSvc)
+	importSvc := services.NewImportService(queries, cityTaxSvc)
 
 	syncSvc := services.NewSyncService(queries)
 	bgSync := services.NewBackgroundSync(queries, syncSvc, cfg.SyncInterval)
@@ -103,7 +104,7 @@ func main() {
 	authHandler := handlers.NewAuthHandler(queries, jwtSvc, oauthConfig, cfg.FrontendURL)
 	propertyHandler := handlers.NewPropertyHandler(queries)
 	bookingHandler := handlers.NewBookingHandler(queries, exchangeSvc)
-	expenseHandler := handlers.NewExpenseHandler(queries)
+	expenseHandler := handlers.NewExpenseHandler(queries, cityTaxSvc)
 	dashboardHandler := handlers.NewDashboardHandler(dashboardSvc, queries)
 	importHandler := handlers.NewImportHandler(importSvc, queries)
 	taxRuleHandler := handlers.NewTaxRuleHandler(queries)

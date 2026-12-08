@@ -14,9 +14,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/extrame/xls"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/shopspring/decimal"
 	"github.com/xuri/excelize/v2"
 
 	"github.com/cristianbutiri/property-manager-v2/internal/database/sqlc"
@@ -26,10 +28,11 @@ var errSkipRow = fmt.Errorf("row skipped")
 
 type ImportService struct {
 	queries *sqlc.Queries
+	cityTax *CityTaxService
 }
 
-func NewImportService(q *sqlc.Queries) *ImportService {
-	return &ImportService{queries: q}
+func NewImportService(q *sqlc.Queries, cityTax *CityTaxService) *ImportService {
+	return &ImportService{queries: q, cityTax: cityTax}
 }
 
 type ImportResult struct {
@@ -70,13 +73,20 @@ func (s *ImportService) ImportFile(ctx context.Context, propertyID pgtype.UUID, 
 	log.Printf("[import] header: %v", header)
 	result := &ImportResult{}
 
+	var cityTaxRules CityTaxRules
+	if platform == "booking" {
+		if cityTaxRules, err = s.cityTax.Rules(ctx, propertyID); err != nil {
+			return nil, err
+		}
+	}
+
 	for i, row := range records[1:] {
 		var params sqlc.UpsertBookingParams
 		var parseErr error
 
 		switch platform {
 		case "booking":
-			params, parseErr = parseBookingComRow(header, row, propertyID, nil)
+			params, parseErr = s.parseBookingWithCityTax(ctx, header, row, propertyID, nil, cityTaxRules)
 		case "airbnb":
 			params, parseErr = parseAirbnbRow(header, row, propertyID)
 		default:
@@ -134,13 +144,20 @@ func (s *ImportService) ImportFileWithPayouts(ctx context.Context, propertyID pg
 	log.Printf("[import] file=%s format=%s platform=%s rows=%d", filename, ext, platform, len(records)-1)
 	result := &ImportResult{}
 
+	var cityTaxRules CityTaxRules
+	if platform == "booking" {
+		if cityTaxRules, err = s.cityTax.Rules(ctx, propertyID); err != nil {
+			return nil, err
+		}
+	}
+
 	for i, row := range records[1:] {
 		var params sqlc.UpsertBookingParams
 		var parseErr error
 
 		switch platform {
 		case "booking":
-			params, parseErr = parseBookingComRow(header, row, propertyID, payouts)
+			params, parseErr = s.parseBookingWithCityTax(ctx, header, row, propertyID, payouts, cityTaxRules)
 		case "airbnb":
 			params, parseErr = parseAirbnbRow(header, row, propertyID)
 		default:
@@ -191,9 +208,10 @@ func parsePayoutsFile(filename string, reader io.Reader) (map[string]PayoutData,
 	}
 
 	header := records[0]
-	refIdx := findColumn(header, "reference number", "booking number", "reservation number")
-	amountIdx := findColumn(header, "amount")
-	commissionIdx := findColumn(header, "commission")
+	refIdx := findColumn(header, "reference number", "booking number", "reservation number", "număr rezervare")
+	amountIdx := findColumn(header, "amount", "sumă")
+	commissionIdx := findColumn(header, "commission", "comision")
+	paymentFeeIdx := findColumn(header, paymentFeeColumns...)
 	netIdx := findColumn(header, "net")
 
 	if refIdx < 0 {
@@ -208,7 +226,7 @@ func parsePayoutsFile(filename string, reader io.Reader) (map[string]PayoutData,
 		}
 		payouts[ref] = PayoutData{
 			Gross:      parseAmount(getField(row, amountIdx)),
-			Commission: parseAmount(getField(row, commissionIdx)),
+			Commission: math.Abs(parseAmount(getField(row, commissionIdx))) + math.Abs(parseAmount(getField(row, paymentFeeIdx))),
 			Net:        parseAmount(getField(row, netIdx)),
 		}
 	}
@@ -224,7 +242,33 @@ func readCSV(reader io.Reader) ([][]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse CSV: %w", err)
 	}
+	for _, row := range records {
+		for i := range row {
+			row[i] = repairDoubleUTF8(row[i])
+		}
+	}
 	return records, nil
+}
+
+// repairDoubleUTF8 undoes UTF-8 text that was read as Latin-1 and encoded again,
+// as Booking.com's Romanian payouts export is ("NumÄr" for "Număr"). Text that
+// isn't double-encoded comes back unchanged.
+func repairDoubleUTF8(s string) string {
+	b := make([]byte, 0, len(s))
+	nonASCII := false
+	for _, r := range s {
+		if r > 0xFF {
+			return s
+		}
+		if r >= 0x80 {
+			nonASCII = true
+		}
+		b = append(b, byte(r))
+	}
+	if !nonASCII || !utf8.Valid(b) {
+		return s
+	}
+	return string(b)
 }
 
 func readExcelX(reader io.Reader) ([][]string, error) {
@@ -318,7 +362,7 @@ var cedillaToComma = strings.NewReplacer("ş", "ș", "ţ", "ț", "Ş", "Ș", "Ţ
 
 func findColumn(header []string, names ...string) int {
 	for i, h := range header {
-		normalized := strings.ToLower(cedillaToComma.Replace(strings.TrimSpace(h)))
+		normalized := strings.ToLower(cedillaToComma.Replace(strings.TrimSpace(strings.TrimPrefix(h, "\ufeff"))))
 		for _, name := range names {
 			if normalized == name {
 				return i
@@ -369,20 +413,83 @@ func parseAmount(s string) float64 {
 	return f
 }
 
-func parseBookingComRow(header, row []string, propertyID pgtype.UUID, payouts map[string]PayoutData) (sqlc.UpsertBookingParams, error) {
-	typeIdx := findColumn(header, "type")
-	refIdx := findColumn(header, "reservation number", "booking number", "reservation id", "book number", "reference number", "numărul rezervării")
-	guestIdx := findColumn(header, "booker name", "guest name", "guest name(s)", "guest", "booked by", "rezervat de", "numele clientului")
+// paymentFeeColumns name the fee Booking.com charges for processing a payout,
+// which the payouts export lists apart from the commission.
+var paymentFeeColumns = []string{"payment fee", "payments service fee", "payment service fee", "payment charge", "taxă pentru servicii aferente plăților"}
+
+// bookingRow is a parsed Booking.com row before its city tax is applied.
+type bookingRow struct {
+	params sqlc.UpsertBookingParams
+	// The gross and net already include the city tax, as payouts do.
+	includesCityTax bool
+	// The gross is only estimated from the room rate.
+	estimatedGross bool
+}
+
+// parseBookingWithCityTax parses a Booking.com row and applies the property's
+// city tax to it.
+func (s *ImportService) parseBookingWithCityTax(ctx context.Context, header, row []string, propertyID pgtype.UUID, payouts map[string]PayoutData, rules CityTaxRules) (sqlc.UpsertBookingParams, error) {
+	parsed, err := parseBookingComRow(header, row, propertyID, payouts)
+	if err != nil {
+		return sqlc.UpsertBookingParams{}, err
+	}
+	p := &parsed.params
+	stay := BookingStay{
+		Nights:   int(p.Nights),
+		Guests:   int(p.Guests.Int32),
+		Currency: p.Currency,
+		CheckOut: p.CheckOut.Time,
+	}
+	if !p.Guests.Valid {
+		// Payouts don't list guests; an earlier import may have.
+		if guests, err := s.queries.GetBookingGuests(ctx, sqlc.GetBookingGuestsParams{Platform: "booking", PlatformReference: p.PlatformReference}); err == nil {
+			stay.Guests = int(guests.Int32)
+		}
+	}
+	rule := rules.Active(stay.CheckOut)
+
+	gross := numericToDecimal(p.GrossAmount)
+	var tax decimal.Decimal
+	if parsed.includesCityTax {
+		price, err := s.cityTax.RoomPrice(ctx, rule, gross, stay)
+		if err != nil {
+			return sqlc.UpsertBookingParams{}, err
+		}
+		tax = gross.Sub(price)
+		p.Price = decimalFromFloat(price.InexactFloat64())
+		// Without a city tax to split out, the price keeps it until one is added.
+		p.PriceIncludesCityTax = rule == nil
+	} else {
+		tax, err = s.cityTax.Tax(ctx, rule, numericToDecimal(p.Price), stay)
+		if err != nil {
+			return sqlc.UpsertBookingParams{}, err
+		}
+		p.GrossAmount = decimalFromFloat(gross.Add(tax).InexactFloat64())
+		p.NetAmount = decimalFromFloat(numericToDecimal(p.NetAmount).Add(tax).InexactFloat64())
+	}
+	p.CityTax = decimalFromFloat(tax.InexactFloat64())
+	if parsed.estimatedGross {
+		p.EstimatedGrossAmount = p.GrossAmount
+	}
+	return parsed.params, nil
+}
+
+func parseBookingComRow(header, row []string, propertyID pgtype.UUID, payouts map[string]PayoutData) (bookingRow, error) {
+	typeIdx := findColumn(header, "type", "tip")
+	refIdx := findColumn(header, "reservation number", "booking number", "reservation id", "book number", "reference number", "numărul rezervării", "număr rezervare")
+	guestIdx := findColumn(header, "booker name", "guest name", "guest name(s)", "guest", "booked by", "rezervat de", "numele clientului", "nume oaspete")
 	checkInIdx := findColumn(header, "arrival", "check-in", "checkin")
 	checkOutIdx := findColumn(header, "departure", "check-out", "checkout")
-	amountIdx := findColumn(header, "original amount", "total payment", "total price", "price", "amount", "total", "preț")
+	amountIdx := findColumn(header, "original amount", "total payment", "total price", "price", "amount", "total", "preț", "sumă")
 	priceIdx := findColumn(header, "final amount")
-	commissionIdx := findColumn(header, "commission", "commission amount", "valoare comision")
+	commissionIdx := findColumn(header, "commission", "commission amount", "valoare comision", "comision")
 	commissionPctIdx := findColumn(header, "commission %", "commission%", "comision %")
+	paymentFeeIdx := findColumn(header, paymentFeeColumns...)
 	netIdx := findColumn(header, "net")
-	currencyIdx := findColumn(header, "currency")
-	statusIdx := findColumn(header, "status", "booking status", "reservation status", "statut")
+	currencyIdx := findColumn(header, "currency", "moneda")
+	statusIdx := findColumn(header, "status", "booking status", "reservation status", "statut", "statusul rezervării")
 	nightsIdx := findColumn(header, "duration (nights)", "nights", "number of nights")
+	guestsIdx := findColumn(header, "persons", "persoane", "guests", "number of guests")
 
 	// Detect reservations page format: no "type" column, has "commission %" column,
 	// and no "final amount"/"net" columns (statement has those)
@@ -391,23 +498,23 @@ func parseBookingComRow(header, row []string, propertyID pgtype.UUID, payouts ma
 	// Skip non-reservation rows in reservations statement exports
 	if typeIdx >= 0 {
 		rowType := strings.ToLower(getField(row, typeIdx))
-		if rowType != "" && rowType != "reservation" {
-			return sqlc.UpsertBookingParams{}, errSkipRow
+		if rowType != "" && rowType != "reservation" && rowType != "rezervare" {
+			return bookingRow{}, errSkipRow
 		}
 	}
 
 	ref := getField(row, refIdx)
 	if ref == "" {
-		return sqlc.UpsertBookingParams{}, fmt.Errorf("missing booking reference")
+		return bookingRow{}, fmt.Errorf("missing booking reference")
 	}
 
 	checkIn, err := parseDate(getField(row, checkInIdx))
 	if err != nil {
-		return sqlc.UpsertBookingParams{}, fmt.Errorf("invalid check-in date: %w", err)
+		return bookingRow{}, fmt.Errorf("invalid check-in date: %w", err)
 	}
 	checkOut, err := parseDate(getField(row, checkOutIdx))
 	if err != nil {
-		return sqlc.UpsertBookingParams{}, fmt.Errorf("invalid check-out date: %w", err)
+		return bookingRow{}, fmt.Errorf("invalid check-out date: %w", err)
 	}
 
 	nights := int32(math.Round(checkOut.Sub(checkIn).Hours() / 24))
@@ -417,7 +524,9 @@ func parseBookingComRow(header, row []string, propertyID pgtype.UUID, payouts ma
 		}
 	}
 
-	var estimatedGross pgtype.Numeric // null by default
+	// The payouts export's amount is what the guest paid, city tax included.
+	// Every other export lists the room price alone.
+	includesCityTax := netIdx >= 0 && paymentFeeIdx >= 0 && priceIdx < 0
 
 	gross := parseAmount(getField(row, amountIdx))
 	price := gross
@@ -426,29 +535,23 @@ func parseBookingComRow(header, row []string, propertyID pgtype.UUID, payouts ma
 			price = parsed
 		}
 	}
-	commission := parseAmount(getField(row, commissionIdx))
+	// The payouts export lists fees as negative amounts, and the payment fee
+	// is a platform fee too.
+	commission := math.Abs(parseAmount(getField(row, commissionIdx))) +
+		math.Abs(parseAmount(getField(row, paymentFeeIdx)))
 
-	if isReservationsPage {
-		// Price column is the room rate (no tourist tax included)
-		// estimated_gross = price + (price / 1.11 × 0.03)  — 3% tourist tax on pre-VAT amount
-		roomRate := price
-		estGross := roomRate + (roomRate / 1.11 * 0.03)
-		estGross = math.Round(estGross*100) / 100
-		estimatedGross = decimalFromFloat(estGross)
-
-		// Use estimated gross as best available gross_amount
-		gross = estGross
-
-		// Compute commission from commission % if commission amount column is missing
-		if commission == 0 && commissionPctIdx >= 0 {
-			pct := parseAmount(getField(row, commissionPctIdx))
-			if pct > 0 {
-				commission = math.Round(roomRate*pct) / 100
-			}
+	// Compute commission from commission % if commission amount column is missing
+	if isReservationsPage && commission == 0 && commissionPctIdx >= 0 {
+		if pct := parseAmount(getField(row, commissionPctIdx)); pct > 0 {
+			commission = math.Round(price*pct) / 100
 		}
 	}
 
-	net := gross - commission
+	// Without the city tax, which is applied afterwards, the gross is the room price.
+	if !includesCityTax {
+		gross = price
+	}
+	net := round2(gross - commission)
 	if netIdx >= 0 {
 		if parsed := parseAmount(getField(row, netIdx)); parsed != 0 {
 			net = parsed
@@ -461,7 +564,13 @@ func parseBookingComRow(header, row []string, propertyID pgtype.UUID, payouts ma
 			commission = pd.Commission
 			net = pd.Net
 			price = gross
+			includesCityTax = true
 		}
+	}
+
+	var guests pgtype.Int4
+	if n, err := strconv.Atoi(getField(row, guestsIdx)); err == nil && n > 0 {
+		guests = pgtype.Int4{Int32: int32(n), Valid: true}
 	}
 
 	status := "confirmed"
@@ -478,22 +587,27 @@ func parseBookingComRow(header, row []string, propertyID pgtype.UUID, payouts ma
 		currency = detectCurrency(getField(row, amountIdx))
 	}
 
-	return sqlc.UpsertBookingParams{
-		PropertyID:           propertyID,
-		Platform:             "booking",
-		PlatformReference:    ref,
-		GuestName:            getField(row, guestIdx),
-		CheckIn:              pgtype.Date{Time: checkIn, Valid: true},
-		CheckOut:             pgtype.Date{Time: checkOut, Valid: true},
-		Nights:               nights,
-		GrossAmount:          decimalFromFloat(gross),
-		PlatformFee:          decimalFromFloat(commission),
-		NetAmount:            decimalFromFloat(net),
-		Currency:             currencyOrDefault(currency, "EUR"),
-		Status:               status,
-		Price:                decimalFromFloat(price),
-		EstimatedGrossAmount: estimatedGross,
-	}, nil
+	return bookingRow{params: sqlc.UpsertBookingParams{
+		PropertyID:        propertyID,
+		Platform:          "booking",
+		PlatformReference: ref,
+		GuestName:         getField(row, guestIdx),
+		CheckIn:           pgtype.Date{Time: checkIn, Valid: true},
+		CheckOut:          pgtype.Date{Time: checkOut, Valid: true},
+		Nights:            nights,
+		GrossAmount:       decimalFromFloat(gross),
+		PlatformFee:       decimalFromFloat(commission),
+		NetAmount:         decimalFromFloat(net),
+		Currency:          currencyOrDefault(currency, "EUR"),
+		Status:            status,
+		Price:             decimalFromFloat(price),
+		CityTax:           decimalFromFloat(0),
+		Guests:            guests,
+	}, includesCityTax: includesCityTax, estimatedGross: isReservationsPage}, nil
+}
+
+func round2(f float64) float64 {
+	return math.Round(f*100) / 100
 }
 
 func detectCurrency(amountStr string) string {
@@ -590,10 +704,23 @@ func parseAirbnbRow(header, row []string, propertyID pgtype.UUID) (sqlc.UpsertBo
 		Currency:          currencyOrDefault(currency, "EUR"),
 		Status:            status,
 		Price:             decimalFromFloat(gross),
+		CityTax:           decimalFromFloat(0),
 	}, nil
 }
 
+// romanianMonths maps the month abbreviations of Romanian exports ("1 nov. 2026")
+// to the English ones time.Parse knows.
+var romanianMonths = map[string]string{
+	"ian": "Jan", "feb": "Feb", "mar": "Mar", "apr": "Apr", "mai": "May", "iun": "Jun",
+	"iul": "Jul", "aug": "Aug", "sep": "Sep", "sept": "Sep", "oct": "Oct", "nov": "Nov", "dec": "Dec",
+}
+
 func parseDate(s string) (time.Time, error) {
+	if parts := strings.Fields(strings.ToLower(s)); len(parts) == 3 {
+		if month, ok := romanianMonths[strings.TrimSuffix(parts[1], ".")]; ok {
+			s = parts[0] + " " + month + " " + parts[2]
+		}
+	}
 	formats := []string{
 		"2006-01-02",
 		"01/02/2006",

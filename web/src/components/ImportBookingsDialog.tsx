@@ -196,6 +196,12 @@ export function ImportBookingsDialog({
                     Expected columns: Reservation number, Guest name, Arrival, Departure,
                     Final amount, Commission amount, Status, Currency
                   </p>
+                  <p className="text-xs">
+                    The <span className="font-medium">Payouts</span> export from{" "}
+                    <span className="font-medium">Finance &gt; Payouts</span> works too, and
+                    has the exact amounts paid out, city tax and payment fees included.
+                    Re-importing it corrects bookings already imported.
+                  </p>
                 </>
               )
             ) : (

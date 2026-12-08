@@ -102,10 +102,16 @@ func (h *BookingHandler) ListByProperty(w http.ResponseWriter, r *http.Request) 
 				respondInternalError(w, "failed to convert currency", err)
 				return
 			}
+			cityTax, err := h.exchangeSvc.Convert(r.Context(), numericToDecimal(b.CityTax), b.Currency, targetCurrency, month)
+			if err != nil {
+				respondInternalError(w, "failed to convert currency", err)
+				return
+			}
 			b.GrossAmount = decimalToNumeric(gross)
 			b.Price = decimalToNumeric(price)
 			b.PlatformFee = decimalToNumeric(fee)
 			b.NetAmount = decimalToNumeric(net)
+			b.CityTax = decimalToNumeric(cityTax)
 			b.Currency = targetCurrency
 		}
 	}

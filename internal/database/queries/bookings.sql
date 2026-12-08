@@ -20,8 +20,9 @@ RETURNING *;
 INSERT INTO bookings (
     property_id, platform, platform_reference, guest_name,
     check_in, check_out, nights, gross_amount, platform_fee,
-    net_amount, currency, status, price, estimated_gross_amount
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+    net_amount, currency, status, price, estimated_gross_amount, city_tax, guests,
+    price_includes_city_tax
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 ON CONFLICT (platform, platform_reference) DO UPDATE SET
     guest_name = EXCLUDED.guest_name,
     check_in = EXCLUDED.check_in,
@@ -33,7 +34,10 @@ ON CONFLICT (platform, platform_reference) DO UPDATE SET
     currency = EXCLUDED.currency,
     status = EXCLUDED.status,
     price = EXCLUDED.price,
-    estimated_gross_amount = COALESCE(EXCLUDED.estimated_gross_amount, bookings.estimated_gross_amount)
+    estimated_gross_amount = COALESCE(EXCLUDED.estimated_gross_amount, bookings.estimated_gross_amount),
+    city_tax = EXCLUDED.city_tax,
+    guests = COALESCE(EXCLUDED.guests, bookings.guests),
+    price_includes_city_tax = EXCLUDED.price_includes_city_tax
 RETURNING *;
 
 -- name: DeleteBooking :exec
@@ -46,6 +50,7 @@ SELECT
     COALESCE(SUM(price), 0)::DECIMAL(10,2) AS total_price,
     COALESCE(SUM(platform_fee), 0)::DECIMAL(10,2) AS platform_fees,
     COALESCE(SUM(net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COALESCE(SUM(city_tax), 0)::DECIMAL(10,2) AS city_tax,
     COUNT(*)::INT AS bookings_count,
     COALESCE(SUM(nights), 0)::INT AS total_nights
 FROM bookings
@@ -62,6 +67,7 @@ SELECT
     COALESCE(SUM(price), 0)::DECIMAL(10,2) AS total_price,
     COALESCE(SUM(platform_fee), 0)::DECIMAL(10,2) AS platform_fees,
     COALESCE(SUM(net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COALESCE(SUM(city_tax), 0)::DECIMAL(10,2) AS city_tax,
     COUNT(*)::INT AS bookings_count,
     COALESCE(SUM(nights), 0)::INT AS total_nights
 FROM bookings
@@ -78,6 +84,7 @@ SELECT
     COALESCE(SUM(b.price), 0)::DECIMAL(10,2) AS total_price,
     COALESCE(SUM(b.platform_fee), 0)::DECIMAL(10,2) AS platform_fees,
     COALESCE(SUM(b.net_amount), 0)::DECIMAL(10,2) AS net_income,
+    COALESCE(SUM(b.city_tax), 0)::DECIMAL(10,2) AS city_tax,
     COUNT(*)::INT AS bookings_count,
     COALESCE(SUM(b.nights), 0)::INT AS total_nights
 FROM bookings b
@@ -114,3 +121,19 @@ WHERE b.property_id IN (
   )
   AND b.check_out >= @start_date::date
   AND b.check_out < @end_date::date;
+
+-- name: GetBookingGuests :one
+SELECT guests FROM bookings
+WHERE platform = $1 AND platform_reference = $2;
+
+-- Booking.com bookings carry the city tax in their payout.
+-- name: ListBookingsForCityTax :many
+SELECT id, check_out, nights, guests, price, platform_fee, net_amount, gross_amount, city_tax, currency,
+    price_includes_city_tax
+FROM bookings
+WHERE property_id = $1 AND platform = 'booking';
+
+-- name: UpdateBookingCityTax :exec
+UPDATE bookings
+SET city_tax = $2, gross_amount = $3, net_amount = $4, price = $5, price_includes_city_tax = $6
+WHERE id = $1;
